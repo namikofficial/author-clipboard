@@ -103,8 +103,7 @@ pub fn format_file_size(bytes: u64) -> String {
 pub fn guess_mime_type(path: &Path) -> String {
     let ext = path
         .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+        .map_or_else(String::new, |e| e.to_string_lossy().to_lowercase());
 
     match ext.as_str() {
         // Text

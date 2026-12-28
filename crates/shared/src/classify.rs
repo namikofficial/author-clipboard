@@ -520,11 +520,7 @@ fn is_command(s: &str) -> bool {
     }
 
     // Piped commands
-    if s.contains(" | ") {
-        return true;
-    }
-
-    false
+    s.contains(" | ")
 }
 
 fn is_path(s: &str) -> bool {
@@ -544,11 +540,7 @@ fn is_path(s: &str) -> bool {
     }
 
     // Home directory shorthand
-    if s.starts_with("~/") || s.starts_with("~\\") {
-        return true;
-    }
-
-    false
+    s.starts_with("~/") || s.starts_with("~\\")
 }
 
 fn is_code(s: &str) -> bool {
@@ -621,16 +613,10 @@ fn is_code(s: &str) -> bool {
         .chars()
         .filter(|c| *c == '}' || *c == ']' || *c == ')')
         .count();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    if open_braces > 0
+    open_braces > 0
         && close_braces > 0
-        && (open_braces as i32 - close_braces as i32).abs() <= 2
+        && open_braces.abs_diff(close_braces) <= 2
         && open_braces + close_braces >= 4
-    {
-        return true;
-    }
-
-    false
 }
 
 fn is_file_list(s: &str) -> bool {
