@@ -48,6 +48,7 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - **release:** restore packaging validation
 - **security:** re-derive sensitive flag on import
 - **security:** run sensitive detection in new_html and new_files
+- **shared:** resolve remaining clippy lints
 - **shared:** prefix unused error variables with underscore in db.rs
 - resolve 6 picker navigation/scroll desync bugs
 
@@ -58,6 +59,7 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### 📚 Documentation
 
+- **changelog:** update changelog [skip ci]
 - **changelog:** update changelog [skip ci]
 - **changelog:** add Unreleased dev section and curated highlights
 - **changelog:** update changelog
