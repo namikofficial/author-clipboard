@@ -1,8 +1,28 @@
-//! Global key controller. Populated in T007 (T005 in 0-indexed plan).
+//! Window-level key controller.
+//!
+//! Runs in the default (bubble) propagation phase so child widgets
+//! (`SearchEntry`, `ListBox`, modal dialogs) handle their own keys first.
+//! The controller only sees keys that no child widget consumed.
+//!
+//! Ownership rules:
+//! - GTK `ListBox` owns Up/Down/Home/End/PageUp/PageDown/Enter for
+//!   selection navigation. The controller observes these via
+//!   `connect_row_selected` but does NOT stop propagation.
+//! - `SearchEntry2` owns first-Esc-clear and text input.
+//! - This controller owns /, ?, F1, Ctrl+Enter, Ctrl+Tab, Ctrl+P,
+//!   Ctrl+Shift+S, Ctrl+1..9, Delete, Ctrl+Shift+P, Ctrl+Shift+A,
+//!   Ctrl+Shift+C, and second-Esc-list-focus / popup-close.
+//! - Quit is never emitted from the key controller — Esc close is
+//!   driven by a callback so popup and manager behave differently.
+//!
+//! Key routing:
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │ 1. Widget-level (bubble) — SearchEntry2 clears Esc, text input  │
+//! │ 2. Page-level (bubble) — removed; all page keys now at window   │
+//! │ 3. Window-level (bubble) — this controller                     │
+//! └─────────────────────────────────────────────────────────────────┘
 
-#![allow(dead_code, unused_imports)]
-
-use crate::app::{reduce, Action, AppState, FocusTarget};
+use crate::app::{Action, AppState, FocusTarget};
 use gtk4::gdk;
 use gtk4::gdk::Key;
 use gtk4::gdk::ModifierType;
@@ -12,96 +32,209 @@ use gtk4::EventControllerKey;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Map a key + modifiers to an Action. Pure — no I/O, no GTK init required for tests.
-pub fn map_key_extended(key: Key, mods: ModifierType) -> Option<Action> {
+/// Map a key + modifiers to an action for the window-level controller.
+///
+/// Returns `None` for keys that should bubble to child widgets (navigation,
+/// Enter, text input). The caller decides what to do with the action
+/// (reduce state, focus widgets, close window).
+pub fn map_window_key(key: Key, mods: ModifierType) -> Option<Action> {
     let ctrl = mods.contains(ModifierType::CONTROL_MASK);
     let shift = mods.contains(ModifierType::SHIFT_MASK);
+    let alt = mods.contains(ModifierType::ALT_MASK);
 
-    #[allow(clippy::match_same_arms)] // distinct keys map to the same action
-    match (key, ctrl, shift) {
-        // Navigation
-        (Key::Up, false, false) => Some(Action::MoveBy(-1)),
-        (Key::Down, false, false) => Some(Action::MoveBy(1)),
-        (Key::Home, false, false) => Some(Action::MoveTo(0)),
-        (Key::End, false, false) => Some(Action::MoveTo(usize::MAX)), // clamp in reducer
-        (Key::Page_Up, false, false) => Some(Action::MovePage(-1)),
-        (Key::Page_Down, false, false) => Some(Action::MovePage(1)),
-        // Focus
-        (Key::Escape, false, false) => Some(Action::Focus(FocusTarget::List)), // runtime resolves Esc via resolve_escape
-        (Key::slash | Key::KP_Delete, false, false) => Some(Action::Focus(FocusTarget::Search)),
-        // ? shortcut (Shift+/)
-        (Key::minus, false, true) => Some(Action::Focus(FocusTarget::Search)), // ? is -/Shift on some layouts
+    #[allow(clippy::match_same_arms)]
+    match (key, ctrl, shift, alt) {
+        // Focus search
+        (Key::slash, false, false, false) => Some(Action::Focus(FocusTarget::Search)),
+        // ? shortcut (Shift+/) — same target on some layouts
+        (Key::minus, false, true, false) => Some(Action::Focus(FocusTarget::Search)),
         // Shortcuts overlay
-        (Key::question | Key::F1, false, false) => Some(Action::Focus(FocusTarget::Modal)),
-        // Quick pick Ctrl+1..9
-        (Key::_1, true, false) => Some(Action::MoveTo(0)),
-        (Key::_2, true, false) => Some(Action::MoveTo(1)),
-        (Key::_3, true, false) => Some(Action::MoveTo(2)),
-        (Key::_4, true, false) => Some(Action::MoveTo(3)),
-        (Key::_5, true, false) => Some(Action::MoveTo(4)),
-        (Key::_6, true, false) => Some(Action::MoveTo(5)),
-        (Key::_7, true, false) => Some(Action::MoveTo(6)),
-        (Key::_8, true, false) => Some(Action::MoveTo(7)),
-        (Key::_9, true, false) => Some(Action::MoveTo(8)),
+        (Key::question | Key::F1, false, false, false) => Some(Action::Focus(FocusTarget::Modal)),
         // Page navigation
-        (Key::Tab, true, false) => Some(Action::CyclePage(1)), // Ctrl+Tab = next
-        (Key::Tab, true, true) => Some(Action::CyclePage(-1)), // Ctrl+Shift+Tab = prev
-        // Actions (runtime decides copy vs quick-paste based on mode)
-        (Key::Return, false, false) => Some(Action::Focus(FocusTarget::List)), // Enter in list = copy; runtime wires copy
+        (Key::Tab, true, false, false) => Some(Action::CyclePage(1)),
+        (Key::Tab, true, true, false) => Some(Action::CyclePage(-1)),
+        // Organization shortcuts
+        (Key::p, true, false, false) => Some(Action::ToggleSelectedPin),
+        (Key::s, true, true, false) => Some(Action::ToggleSelectedStar),
+        // Ctrl+Enter alternates activation mode
+        (Key::Return | Key::KP_Enter, true, false, false) => Some(Action::AltActivate),
+        // Ctrl+1..9 quick pick — select by visible position
+        (Key::_1, true, false, false) => Some(Action::QuickPickItem(0)),
+        (Key::_2, true, false, false) => Some(Action::QuickPickItem(1)),
+        (Key::_3, true, false, false) => Some(Action::QuickPickItem(2)),
+        (Key::_4, true, false, false) => Some(Action::QuickPickItem(3)),
+        (Key::_5, true, false, false) => Some(Action::QuickPickItem(4)),
+        (Key::_6, true, false, false) => Some(Action::QuickPickItem(5)),
+        (Key::_7, true, false, false) => Some(Action::QuickPickItem(6)),
+        (Key::_8, true, false, false) => Some(Action::QuickPickItem(7)),
+        (Key::_9, true, false, false) => Some(Action::QuickPickItem(8)),
+        // Delete / Ctrl+D — delete selected item
+        (Key::Delete | Key::KP_Delete, _, _, _)
+            if !ctrl && !alt =>
+        {
+            Some(Action::DeleteSelected)
+        }
+        (Key::d, true, false, false) => Some(Action::DeleteSelected),
         _ => None,
     }
 }
 
-/// Install the global key controller on a top-level widget.
+/// Install the window-level key controller.
 ///
-/// This controller runs in [`PropagationPhase::Capture`] so it fires
-/// before any widget's built-in handler. That is what fixes the
-/// "Esc doesn't close when search has focus" bug (US-001).
+/// `close_window` is called when Esc should close the popup (not the manager).
+/// The controller runs in the default (bubble) phase, so child widgets
+/// (`SearchEntry`, `ListBox`, dialogs) process their own keys first.
+///
+/// # Parameters
+/// * `widget` — the top-level window or parent widget.
+/// * `state` — shared `AppState`.
+/// * `effects_tx` — channel to send effects.
+/// * `close_window` — closure invoked to close the window (popup only).
+/// * `search_entry` — optional reference to the search entry for focus.
+/// * `list_box` — optional reference to the list box for focus-on-Esc.
+/// * `on_page_key` — optional callback for keys that need page-level context
+///   (Ctrl+Shift+P, Ctrl+Shift+A, Ctrl+Shift+C).
 pub fn install(
-    window: &impl IsA<gtk4::Widget>,
+    widget: &impl IsA<gtk4::Widget>,
     state: &Rc<RefCell<AppState>>,
     effects_tx: &std::sync::mpsc::Sender<crate::Effect>,
+    close_window: Option<Box<dyn Fn() + 'static>>,
+    search_entry: Option<&gtk4::SearchEntry>,
+    list_box: Option<&gtk4::ListBox>,
+    on_page_key: Option<Box<dyn Fn(gdk::Key, ModifierType) -> Propagation + 'static>>,
 ) -> EventControllerKey {
     use crate::controller::focus::resolve_escape;
     use crate::controller::focus::EscOutcome;
 
     let controller = EventControllerKey::new();
-    controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let st = state.clone();
     let tx = effects_tx.clone();
-    controller.connect_key_pressed(move |_, key, mods, _| {
+
+    // Keep handles to search and list for focus management.
+    let search = search_entry.cloned();
+    let list = list_box.cloned();
+
+    controller.connect_key_pressed(move |_, key, _keycode, mods| {
+        // ── Esc handling ──────────────────────────────────────────
         if key == gdk::Key::Escape {
-            let outcome = resolve_escape(st.borrow().focus, st.borrow().search_query.is_empty());
+            let s = st.borrow();
+            let outcome = resolve_escape(s.focus, s.search_query.is_empty());
+            drop(s);
+
+            // If Esc was handled by a child widget (SearchEntry cleared
+            // text and stopped propagation), we don't see it here in bubble
+            // phase. So we always handle it: when search text is non-empty,
+            // clear search. When search text is empty and search has focus,
+            // focus list. When list has focus, close popup.
             match outcome {
-                EscOutcome::Close => {
-                    // Runtime will close the window.
-                    Propagation::Stop
-                }
                 EscOutcome::ClearSearch => {
-                    // Runtime clears the search entry.
+                    // SearchEntry2 already handles this and stops propagation,
+                    // so we should only reach this branch if the search widget
+                    // didn't consume it (defensive: still handle it here).
+                    if let Some(ref entry) = search {
+                        entry.set_text("");
+                        st.borrow_mut().search_query = String::new();
+                        let _ = tx.send(crate::Effect::RefreshItems);
+                    }
                     Propagation::Stop
                 }
                 EscOutcome::BlurSearch => {
-                    // Runtime blurs search and returns focus to list.
+                    // Search text is empty; transfer focus to the list.
+                    if let Some(ref lb) = list {
+                        lb.grab_focus();
+                    }
+                    st.borrow_mut().focus = FocusTarget::List;
                     Propagation::Stop
                 }
-                EscOutcome::Proceed => Propagation::Proceed,
+                EscOutcome::Close => {
+                    // List has focus; close the popup (or no-op in manager).
+                    if let Some(ref close) = close_window {
+                        close();
+                    }
+                    Propagation::Stop
+                }
+                EscOutcome::Proceed => {
+                    // Modal/text input/no focus: let widget handle its own Esc.
+                    Propagation::Proceed
+                }
             }
-        } else if let Some(action) =
-            map_key_extended(key, gdk::ModifierType::from_bits_truncate(mods))
-        {
-            let mut s = st.borrow_mut();
-            let effects = reduce(&mut s, action);
-            for eff in effects {
-                let _ = tx.send(eff);
+        }
+        // ── Page-level keys (forwarded if callback provided) ──────
+        else if ctrl_or_page_key(mods) {
+            if let Some(ref page_cb) = on_page_key {
+                let result = page_cb(key.clone(), mods);
+                if result == Propagation::Stop {
+                    return Propagation::Stop;
+                }
             }
-            Propagation::Stop
+            // Fall through to window key mapping.
+            handle_window_action(key, mods, &st, &tx, &search, &list, &close_window)
+        }
+        // ── Org shortcuts (/, Ctrl+Tab, Ctrl+P, etc.) ───────────
+        else if map_window_key(key, mods).is_some() {
+            handle_window_action(key, mods, &st, &tx, &search, &list, &close_window)
         } else {
             Propagation::Proceed
         }
     });
-    window.add_controller(controller.clone());
+
+    widget.add_controller(controller.clone());
     controller
+}
+
+/// Check if the modifier combination indicates a page-level key.
+fn ctrl_or_page_key(mods: ModifierType) -> bool {
+    let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+    let shift = mods.contains(ModifierType::SHIFT_MASK);
+    ctrl && (shift || !shift) // all Ctrl-based keys potentially page-level
+}
+
+/// Handle a window-level action: focus search, reduce state, send effects.
+fn handle_window_action(
+    key: gdk::Key,
+    mods: ModifierType,
+    st: &Rc<RefCell<AppState>>,
+    tx: &std::sync::mpsc::Sender<crate::Effect>,
+    search: &Option<gtk4::SearchEntry>,
+    _list: &Option<gtk4::ListBox>,
+    _close_window: &Option<Box<dyn Fn() + 'static>>,
+) -> Propagation {
+    if let Some(action) = map_window_key(key, mods) {
+        // `/` focuses the search entry — handle before moving action.
+        if matches!(action, Action::Focus(FocusTarget::Search)) {
+            let mut s = st.borrow_mut();
+            s.focus = FocusTarget::Search;
+            drop(s);
+            if let Some(ref entry) = search {
+                entry.grab_focus();
+            }
+            return Propagation::Stop;
+        }
+        // Delete guard: don't delete if search has focus or text input is focused
+        if matches!(action, Action::DeleteSelected) {
+            let s = st.borrow();
+            if s.focus == FocusTarget::Search || s.focus == FocusTarget::TextInput {
+                return Propagation::Proceed;
+            }
+            drop(s);
+        }
+        // All other actions go through the reducer.
+        let is_cycle = matches!(action, Action::CyclePage(_));
+        let mut s = st.borrow_mut();
+        let effects = crate::app::reduce(&mut s, action);
+        drop(s);
+        for eff in effects {
+            let _ = tx.send(eff);
+        }
+        // Ctrl+Tab continues to page, others stop here.
+        if is_cycle {
+            Propagation::Proceed
+        } else {
+            Propagation::Stop
+        }
+    } else {
+        Propagation::Proceed
+    }
 }
 
 #[cfg(test)]
@@ -111,49 +244,25 @@ mod tests {
     use gtk4::gdk::ModifierType;
 
     #[test]
-    fn map_key_up_returns_move_by_minus_1() {
+    fn map_window_key_slash_returns_focus_search() {
         assert_eq!(
-            map_key_extended(Key::Up, ModifierType::empty()),
-            Some(Action::MoveBy(-1))
+            map_window_key(Key::slash, ModifierType::empty()),
+            Some(Action::Focus(FocusTarget::Search))
         );
     }
 
     #[test]
-    fn map_key_down_returns_move_by_1() {
+    fn map_window_key_ctrl_tab_returns_cycle_page_1() {
         assert_eq!(
-            map_key_extended(Key::Down, ModifierType::empty()),
-            Some(Action::MoveBy(1))
-        );
-    }
-
-    #[test]
-    fn map_key_ctrl_1_returns_move_to_0() {
-        assert_eq!(
-            map_key_extended(Key::_1, ModifierType::CONTROL_MASK),
-            Some(Action::MoveTo(0))
-        );
-    }
-
-    #[test]
-    fn map_key_ctrl_2_returns_move_to_1() {
-        assert_eq!(
-            map_key_extended(Key::_2, ModifierType::CONTROL_MASK),
-            Some(Action::MoveTo(1))
-        );
-    }
-
-    #[test]
-    fn map_key_ctrl_tab_returns_cycle_page_1() {
-        assert_eq!(
-            map_key_extended(Key::Tab, ModifierType::CONTROL_MASK),
+            map_window_key(Key::Tab, ModifierType::CONTROL_MASK),
             Some(Action::CyclePage(1))
         );
     }
 
     #[test]
-    fn map_key_ctrl_shift_tab_returns_cycle_page_neg_1() {
+    fn map_window_key_ctrl_shift_tab_returns_cycle_page_neg_1() {
         assert_eq!(
-            map_key_extended(
+            map_window_key(
                 Key::Tab,
                 ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
             ),
@@ -162,66 +271,108 @@ mod tests {
     }
 
     #[test]
-    fn map_key_slash_without_ctrl_returns_focus_search() {
+    fn map_window_key_question_opens_shortcuts() {
         assert_eq!(
-            map_key_extended(Key::slash, ModifierType::empty()),
-            Some(Action::Focus(FocusTarget::Search))
-        );
-    }
-
-    #[test]
-    fn map_key_escape_returns_focus_list() {
-        assert_eq!(
-            map_key_extended(Key::Escape, ModifierType::empty()),
-            Some(Action::Focus(FocusTarget::List))
-        );
-    }
-
-    #[test]
-    fn map_key_question_opens_shortcuts_overlay() {
-        assert_eq!(
-            map_key_extended(Key::question, ModifierType::empty()),
+            map_window_key(Key::question, ModifierType::empty()),
             Some(Action::Focus(FocusTarget::Modal))
         );
     }
 
     #[test]
-    fn map_key_f1_opens_shortcuts_overlay() {
+    fn map_window_key_ctrl_p_returns_toggle_pin() {
         assert_eq!(
-            map_key_extended(Key::F1, ModifierType::empty()),
-            Some(Action::Focus(FocusTarget::Modal))
+            map_window_key(Key::p, ModifierType::CONTROL_MASK),
+            Some(Action::ToggleSelectedPin)
         );
     }
 
     #[test]
-    fn map_key_return_without_modifiers_focuses_list() {
+    fn map_window_key_ctrl_shift_s_returns_toggle_star() {
         assert_eq!(
-            map_key_extended(Key::Return, ModifierType::empty()),
-            Some(Action::Focus(FocusTarget::List))
+            map_window_key(
+                Key::s,
+                ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
+            ),
+            Some(Action::ToggleSelectedStar)
         );
     }
 
     #[test]
-    fn map_key_home_goes_to_first() {
+    fn map_window_key_ctrl_enter_returns_alt_activate() {
         assert_eq!(
-            map_key_extended(Key::Home, ModifierType::empty()),
-            Some(Action::MoveTo(0))
+            map_window_key(Key::Return, ModifierType::CONTROL_MASK),
+            Some(Action::AltActivate)
         );
     }
 
     #[test]
-    fn map_key_page_up_moves_page_backward() {
+    fn map_window_key_ctrl_kp_enter_returns_alt_activate() {
         assert_eq!(
-            map_key_extended(Key::Page_Up, ModifierType::empty()),
-            Some(Action::MovePage(-1))
+            map_window_key(Key::KP_Enter, ModifierType::CONTROL_MASK),
+            Some(Action::AltActivate)
         );
     }
 
     #[test]
-    fn map_key_page_down_moves_page_forward() {
+    fn map_window_key_delete_returns_delete_selected() {
         assert_eq!(
-            map_key_extended(Key::Page_Down, ModifierType::empty()),
-            Some(Action::MovePage(1))
+            map_window_key(Key::Delete, ModifierType::empty()),
+            Some(Action::DeleteSelected)
+        );
+    }
+
+    #[test]
+    fn map_window_key_ctrl_d_returns_delete_selected() {
+        assert_eq!(
+            map_window_key(Key::d, ModifierType::CONTROL_MASK),
+            Some(Action::DeleteSelected)
+        );
+    }
+
+    #[test]
+    fn map_window_key_ctrl_1_returns_quick_pick_0() {
+        assert_eq!(
+            map_window_key(Key::_1, ModifierType::CONTROL_MASK),
+            Some(Action::QuickPickItem(0))
+        );
+    }
+
+    #[test]
+    fn map_window_key_ctrl_9_returns_quick_pick_8() {
+        assert_eq!(
+            map_window_key(Key::_9, ModifierType::CONTROL_MASK),
+            Some(Action::QuickPickItem(8))
+        );
+    }
+
+    #[test]
+    fn map_window_key_navigation_keys_return_none() {
+        // Navigation is handled by ListBox, not the window controller.
+        assert_eq!(map_window_key(Key::Up, ModifierType::empty()), None);
+        assert_eq!(map_window_key(Key::Down, ModifierType::empty()), None);
+        assert_eq!(map_window_key(Key::Home, ModifierType::empty()), None);
+        assert_eq!(map_window_key(Key::End, ModifierType::empty()), None);
+        assert_eq!(map_window_key(Key::Page_Up, ModifierType::empty()), None);
+        assert_eq!(map_window_key(Key::Page_Down, ModifierType::empty()), None);
+        assert_eq!(map_window_key(Key::Return, ModifierType::empty()), None);
+        assert_eq!(map_window_key(Key::Escape, ModifierType::empty()), None);
+    }
+
+    #[test]
+    fn map_window_key_modified_enter_returns_none() {
+        // Shift+Enter should not trigger AltActivate.
+        assert_eq!(
+            map_window_key(Key::Return, ModifierType::SHIFT_MASK),
+            None
+        );
+    }
+
+    #[test]
+    fn map_window_key_alt_combos_return_none() {
+        // Alt combos are reserved (not mapped yet).
+        assert_eq!(
+            map_window_key(Key::p, ModifierType::ALT_MASK),
+            None
         );
     }
 }

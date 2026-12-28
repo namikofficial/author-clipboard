@@ -5,6 +5,8 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::app::{Action, AppState, Effect, PageId};
 use crate::settings::Settings;
@@ -21,7 +23,7 @@ pub fn run(config: ManagerConfig) -> anyhow::Result<()> {
         .build();
 
     app.connect_activate(move |app| {
-        if let Err(e) = build_manager_window(app) {
+        if let Err(e) = build_manager_window(app, &config) {
             tracing::error!(?e, "failed to build manager");
             app.quit();
         }
@@ -37,13 +39,13 @@ pub fn run(config: ManagerConfig) -> anyhow::Result<()> {
     clippy::too_many_lines,
     clippy::items_after_statements
 )]
-fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
+fn build_manager_window(app: &adw::Application, config: &ManagerConfig) -> anyhow::Result<()> {
     let settings = Settings::new();
     let (default_w, default_h) = settings.as_ref().map_or((1100, 720), Settings::window_size);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Clipboard Manager")
+        .title("Author Clipboard")
         .default_width(default_w)
         .default_height(default_h)
         .build();
@@ -57,12 +59,29 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
 
     // ── Header ────────────────────────────────────────────────
     let header = adw::HeaderBar::builder()
-        .title_widget(&gtk4::Label::new(Some("Clipboard Manager")))
+        .title_widget(&gtk4::Label::new(Some("Author Clipboard")))
         .build();
+
+    // ── Toast overlay (built early so settings page can use it) ─
+    let toast_overlay = adw::ToastOverlay::new();
+    let toast_fn: crate::pages::settings::ToastFn = {
+        let overlay = toast_overlay.clone();
+        Rc::new(move |msg: &str| {
+            overlay.add_toast(adw::Toast::new(msg));
+        })
+    };
 
     // ── Content pages (built once, cached) ────────────────────
     let shared_config = author_clipboard_shared::config::Config::load();
-    let clipboard_props = crate::pages::clipboard::ClipboardPageProps::default();
+    let shared_config_cell: Rc<RefCell<_>> = Rc::new(RefCell::new(shared_config.clone()));
+    let clipboard_props = crate::pages::clipboard::ClipboardPageProps {
+        initial_query: config.clipboard_query.clone().unwrap_or_default(),
+        initial_filter: config.clipboard_filter,
+        count: config.clipboard_count.max(1),
+        source: config.clipboard_source,
+        include_sensitive: config.clipboard_include_sensitive,
+        action: config.clipboard_action,
+    };
 
     // Clipboard page uses a Paned: list on left, preview on right.
     let clipboard_paned = gtk4::Paned::builder()
@@ -83,26 +102,45 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
         }),
     );
 
-    let clipboard_page_content = crate::pages::clipboard::build(&clipboard_props, move |req| {
-        tracing::info!(id = req.id, mime = %req.mime, "manager copy");
-        if let Err(e) = crate::pages::clipboard::copy_via_ipc(req.id, &req.mime) {
-            tracing::warn!(?e, "manager copy failed");
-        }
-    });
+    let service: std::sync::Arc<dyn crate::service::ClipboardService> =
+        std::sync::Arc::new(crate::service::ServiceHandle::new());
+    let service_for_copy = service.clone();
+    let clipboard_page_content =
+        crate::pages::clipboard::build(&clipboard_props, &state, service.clone(), move |req| {
+            tracing::info!(id = req.id, mime = %req.mime, mode = ?req.mode, "manager copy");
+            let service = service_for_copy.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Err(error) = service
+                    .copy(crate::service::CopyRequest {
+                        id: req.id,
+                        mode: req.mode,
+                        mime: Some(req.mime),
+                    })
+                    .await
+                {
+                    tracing::warn!(%error, "manager copy failed");
+                }
+            });
+        });
 
     clipboard_paned.set_start_child(Some(&clipboard_page_content));
     clipboard_paned.set_end_child(Some(preview.widget()));
 
     // ── Sidebar list ──────────────────────────────────────────
-    let sidebar_list = gtk4::ListBox::builder().width_request(180).build();
+    // Width bumped from 180→200 to give the icon + label
+    // breathing room. The selected row's pill background and
+    // padding are driven by the `list.sidebar` rules in
+    // `data/style.css`.
+    let sidebar_list = gtk4::ListBox::builder().width_request(200).build();
     sidebar_list.add_css_class("sidebar");
 
     fn make_sidebar_row(label: &str, icon_name: &str, page_tag: &str) -> gtk4::ListBoxRow {
-        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        hbox.set_margin_top(8);
-        hbox.set_margin_bottom(8);
-        hbox.set_margin_start(12);
-        hbox.set_margin_end(12);
+        // The hbox padding / spacing are all driven by the
+        // `list.sidebar > row > box` CSS rule, so the Rust
+        // side is just a plain hbox. We keep the widget-name
+        // pattern intact because the row-activation handler
+        // reads it back to figure out which page to switch to.
+        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         let icon = gtk4::Image::from_icon_name(icon_name);
         let label_w = gtk4::Label::new(Some(label));
         label_w.set_halign(gtk4::Align::Start);
@@ -118,7 +156,9 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
 
     fn sidebar_icon_for(page: PageId) -> &'static str {
         match page {
+            PageId::Home => "go-home-symbolic",
             PageId::Clipboard => "edit-paste-symbolic",
+            PageId::Collections => "folder-symbolic",
             PageId::Emoji => "smiley-symbolic",
             PageId::Symbols => "insert-symbol-symbolic",
             PageId::Kaomoji => "face-smile-symbolic",
@@ -128,7 +168,9 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
     }
 
     let page_labels: &[(PageId, &str)] = &[
+        (PageId::Home, "Home"),
         (PageId::Clipboard, "Clipboard"),
+        (PageId::Collections, "Collections"),
         (PageId::Emoji, "Emoji"),
         (PageId::Symbols, "Symbols"),
         (PageId::Kaomoji, "Kaomoji"),
@@ -144,12 +186,25 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
         sidebar_list.append(&row);
 
         let content_widget: gtk4::Widget = match page_id {
+            PageId::Home => crate::pages::home::build(&shared_config, service.clone()).upcast(),
             PageId::Clipboard => clipboard_paned.clone().upcast(),
+            PageId::Collections => {
+                crate::pages::collections::build(&shared_config, service.clone()).upcast()
+            }
             PageId::Emoji => crate::pages::emoji::build().upcast(),
             PageId::Symbols => crate::pages::symbols::build().upcast(),
             PageId::Kaomoji => crate::pages::kaomoji::build().upcast(),
-            PageId::Snippets => crate::pages::snippets::build(&shared_config).upcast(),
-            PageId::Settings => crate::pages::settings::build(&shared_config).upcast(),
+            PageId::Snippets => {
+                crate::pages::snippets::build(&shared_config, service.clone()).upcast()
+            }
+            PageId::Settings => {
+                crate::pages::settings::build(
+                    shared_config_cell.clone(),
+                    service.clone(),
+                    toast_fn.clone(),
+                )
+                .upcast()
+            }
         };
 
         let page_widget = if matches!(page_id, PageId::Clipboard | PageId::Settings) {
@@ -179,8 +234,23 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
         stack.add_child(widget);
     }
 
-    // Show first page.
-    if let Some((_, first_widget)) = page_widgets.first() {
+    // Select initial page: CLI deep-link wins, then GSettings, then first.
+    let default_page = config
+        .initial_page
+        .or_else(|| settings.as_ref().map(crate::settings::Settings::last_page))
+        .unwrap_or(PageId::Clipboard);
+
+    if let Some(idx) = page_widgets
+        .iter()
+        .position(|(pid, _)| pid == &default_page)
+    {
+        if let Some((_, widget)) = page_widgets.get(idx) {
+            stack.set_visible_child(widget);
+        }
+        if let Some(row) = sidebar_list.row_at_index(i32::try_from(idx).unwrap_or(0)) {
+            sidebar_list.select_row(Some(&row));
+        }
+    } else if let Some((_, first_widget)) = page_widgets.first() {
         stack.set_visible_child(first_widget);
     }
 
@@ -226,16 +296,6 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
             }
         }
     });
-
-    // Select initial page from GSettings.
-    if let Some(ref settings) = settings {
-        let last_page = settings.last_page();
-        if let Some(idx) = page_widgets.iter().position(|(pid, _)| pid == &last_page) {
-            if let Some(row) = sidebar_list.row_at_index(i32::try_from(idx).unwrap_or(0)) {
-                sidebar_list.select_row(Some(&row));
-            }
-        }
-    }
 
     // ── Status bar ────────────────────────────────────────────
     let status_label = gtk4::Label::new(Some("● Daemon"));
@@ -298,27 +358,107 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
     toast_overlay.set_child(Some(&toolbar));
     window.set_content(Some(&toast_overlay));
 
-    // ── Global key controller ─────────────────────────────────
+    // ── Key controller (bubble phase, no close-window) ───────
+    // Manager never closes on Esc — the controller only handles
+    // / for search focus, Ctrl+Tab for page cycling, and
+    // organization shortcuts.
     let (tx, rx) = std::sync::mpsc::channel::<Effect>();
-    crate::controller::key::install(&window, &state, &tx);
+    {
+        let content_widget: gtk4::Widget = content_vbox.upcast();
+        let search = find_search_entry(&content_widget);
+        let list = find_list_box(&content_widget);
+        let page_keys = crate::controller::install_page_keys(&state, &tx);
+        crate::controller::key::install(
+            &window,
+            &state,
+            &tx,
+            None::<Box<dyn Fn()>>, // no close-window in manager
+            search.as_ref(),
+            list.as_ref(),
+            Some(page_keys),
+        );
+    }
 
     // Handle effects from the channel on the GTK thread.
     let toast_overlay_for_rx = toast_overlay.clone();
+    let service_for_effects = service.clone();
     glib::idle_add_local(move || {
         while let Ok(eff) = rx.try_recv() {
             match eff {
-                Effect::AddToast(ref msg) => {
-                    toast_overlay_for_rx.add_toast(adw::Toast::new(msg));
+                Effect::AddToast(msg) => {
+                    toast_overlay_for_rx.add_toast(adw::Toast::new(&msg));
                 }
-                Effect::Quit => {
-                    if let Some(w) = toast_overlay_for_rx
-                        .root()
-                        .and_then(|r| r.downcast::<adw::ApplicationWindow>().ok())
-                    {
-                        w.close();
-                    }
+                Effect::CopyItem { id, mode, mime } => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.copy(crate::service::CopyRequest { id, mode, mime }).await;
+                    });
                 }
-                _ => {}
+                Effect::QuickPasteItem { id, mime } => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.copy(crate::service::CopyRequest {
+                            id,
+                            mode: author_clipboard_shared::ipc::CopyMode::QuickPaste,
+                            mime,
+                        }).await;
+                    });
+                }
+                Effect::CopyPlainText(id) => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.copy(crate::service::CopyRequest {
+                            id,
+                            mode: author_clipboard_shared::ipc::CopyMode::CopyPlainText,
+                            mime: None,
+                        }).await;
+                    });
+                }
+                Effect::PinItem(id) => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::Pin { id }).await;
+                    });
+                }
+                Effect::UnpinItem(id) => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::Unpin { id }).await;
+                    });
+                }
+                Effect::StarItem(id) => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::ToggleStar { id }).await;
+                    });
+                }
+                Effect::UnstarItem(id) => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::ToggleStar { id }).await;
+                    });
+                }
+                Effect::DeleteItem(id) => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::Delete { id }).await;
+                    });
+                }
+                Effect::ClearUnpinned => {
+                    let srv = service_for_effects.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::ClearUnpinned).await;
+                    });
+                }
+                Effect::RefreshItems => {
+                    // Handled by the page's fetch cycle.
+                }
+                Effect::RefreshSnippets => {}
+                Effect::TransformContent(_)
+                | Effect::CreateSnippet(_)
+                | Effect::ShowCollectionChooser(_)
+                | Effect::HideRedacted => {}
+                Effect::PersistGSettings | Effect::PersistConfig | Effect::Quit => {}
             }
         }
         glib::ControlFlow::Continue
@@ -338,4 +478,32 @@ fn build_manager_window(app: &adw::Application) -> anyhow::Result<()> {
 
     window.present();
     Ok(())
+}
+
+fn find_search_entry(widget: &gtk4::Widget) -> Option<gtk4::SearchEntry> {
+    if let Ok(entry) = widget.clone().downcast::<gtk4::SearchEntry>() {
+        return Some(entry);
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_search_entry(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn find_list_box(widget: &gtk4::Widget) -> Option<gtk4::ListBox> {
+    if let Ok(list) = widget.clone().downcast::<gtk4::ListBox>() {
+        return Some(list);
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_list_box(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
 }

@@ -1,9 +1,9 @@
 /* author-clipboard UI stylesheet
  *
  * Compiled into the GResource bundle at build time and loaded
- * automatically on app startup. Defines the 14 design tokens
- * (colors, radii, shadows, motion) and the cute pill / chip /
- * item-row visual language.
+ * automatically on app startup. Defines the design tokens
+ * (colors, spacing, radii, shadows, motion, focus) and the
+ * cute pill / chip / item-row visual language.
  */
 
 :root {
@@ -13,6 +13,7 @@
   --surface-0:     @window_bg_color;
   --surface-1:     @card_bg_color;
   --surface-2:     @view_bg_color;
+  --surface-warm:  mix(@accent_bg_color, @window_bg_color, 0.08);
   --text-0:        @window_fg_color;
   --text-1:        @view_fg_color;
   --text-2:        @dim_label_fg_color;
@@ -21,6 +22,17 @@
   --success:       @success_bg_color;
   --warning:       @warning_bg_color;
 
+  /* ── Spacing scale ──────────────────────────────────────── */
+  /* 4px-based scale used for padding, margin, and gaps. Mirrors
+   * the libadwaita "compact" rhythm: one step = 4 logical px. */
+  --space-2xs:     2px;
+  --space-xs:      4px;
+  --space-sm:      6px;
+  --space-md:      8px;
+  --space-lg:      12px;
+  --space-xl:      16px;
+  --space-2xl:     24px;
+
   /* ── Radii ──────────────────────────────────────────────── */
   --radius-sm:     6px;
   --radius-md:     12px;
@@ -28,8 +40,18 @@
   --radius-pill:   999px;
 
   /* ── Shadows ────────────────────────────────────────────── */
-  --shadow-sm:     0 1px 2px rgba(0, 0, 0, 0.06);
-  --shadow-md:     0 4px 12px rgba(0, 0, 0, 0.10);
+  /* Use alpha(@window_fg_color) instead of rgba(0,0,0,…) so
+   * shadows are visible in both light and dark themes. */
+  --shadow-sm:     0 1px 2px alpha(@window_fg_color, 0.06);
+  --shadow-md:     0 4px 12px alpha(@window_fg_color, 0.10);
+  --shadow-lg:     0 8px 24px alpha(@window_fg_color, 0.14);
+  --shadow-panel:  0 18px 48px alpha(@window_fg_color, 0.18);
+
+  /* ── Focus ring ─────────────────────────────────────────── */
+  /* Shared focus halo applied to all focusable custom widgets. */
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --focus-ring-color: alpha(@accent_bg_color, 0.45);
 
   /* ── Motion ─────────────────────────────────────────────── */
   --motion-fast:   120ms;
@@ -44,7 +66,22 @@
   transition:
     background-color var(--motion-fast) var(--ease-out),
     border-color    var(--motion-fast) var(--ease-out),
-    box-shadow      var(--motion-base) var(--ease-out);
+    box-shadow      var(--motion-base) var(--ease-out),
+    color           var(--motion-fast) var(--ease-out),
+    opacity         var(--motion-base) var(--ease-out);
+}
+
+/* ── Shared focus ring ────────────────────────────────────── */
+/* Applied to focusable custom widgets that GTK's default focus
+ * ring doesn't reach (search, chips, list rows, sidebar). */
+.focusable:focus,
+.focusable:focus-within,
+button:focus,
+entry:focus,
+list row:focus,
+.search-entry:focus-within {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 /* ── Custom scrollbar ─────────────────────────────────────── */
@@ -61,45 +98,128 @@ scrollbar slider:hover {
   background: alpha(currentColor, 0.4);
 }
 
-/* ── Item rows (the cute pill-shaped card) ─────────────────── */
-.item-row {
-  border-radius: var(--radius-md);
-  padding: 10px 14px;
-  margin: 2px 0;
-  background: transparent;
+/* ── Popup shell ──────────────────────────────────────────── */
+/* The popup is a vertical stack of: search, filter bar, list,
+ * status. Each section uses spacing tokens so the rhythm is
+ * consistent and feels like one composition. */
+.popup-shell {
+  background:
+    linear-gradient(145deg,
+      alpha(@accent_bg_color, 0.10),
+      alpha(@window_bg_color, 0.96) 32%,
+      @window_bg_color 100%);
+  border: 1px solid alpha(@accent_bg_color, 0.16);
+  box-shadow: var(--shadow-panel);
 }
-.item-row:hover {
-  background: alpha(@accent_bg_color, 0.08);
+.popup-header {
+  padding: var(--space-xl) var(--space-xl) var(--space-md);
+  border-bottom: 1px solid alpha(@borders_color, 0.70);
+  background:
+    linear-gradient(90deg,
+      alpha(@accent_bg_color, 0.14),
+      alpha(@window_bg_color, 0.48));
 }
-.item-row.selected {
-  background: alpha(@accent_bg_color, 0.18);
-  box-shadow: var(--shadow-sm);
-}
-/* Sensitive red left border — set via JS in item_row.rs */
-.item-row.sensitive {
-  border-left: 3px solid var(--danger);
-}
-
-.item-title {
-  font-size: 13px;
-  font-weight: 500;
+.popup-title {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
   color: var(--text-0);
 }
-.item-subtitle {
+.popup-subtitle {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.popup-mode-chip {
+  border-radius: var(--radius-pill);
+  padding: var(--space-sm) var(--space-lg);
+  background: alpha(@accent_bg_color, 0.14);
+  color: @accent_fg_color;
+  border: 1px solid alpha(@accent_bg_color, 0.28);
+  font-size: 11px;
+  font-weight: 700;
+}
+.popup-close-button {
+  min-width: 34px;
+  min-height: 34px;
+  background: alpha(@window_fg_color, 0.06);
+  border: 1px solid alpha(@borders_color, 0.70);
+}
+.popup-close-button:hover {
+  background: alpha(@error_bg_color, 0.16);
+  color: @error_fg_color;
+  border-color: alpha(@error_bg_color, 0.32);
+}
+.popup-section {
+  /* Horizontal padding for every section. Vertical padding is
+   * handled per-section to keep the search field flush with the
+   * list. */
+  padding-left: var(--space-xl);
+  padding-right: var(--space-xl);
+}
+.popup-section-search {
+  padding-top: var(--space-lg);
+  padding-bottom: var(--space-sm);
+}
+.popup-section-filter {
+  padding-bottom: var(--space-md);
+}
+.popup-section-list {
+  /* The list area has no top padding — the filter bar's bottom
+   * margin already separates them. The status bar below is
+   * bordered by `popup-status`. */
+  background: transparent;
+}
+.popup-status {
+  padding: var(--space-sm) var(--space-xl);
+  border-top: 1px solid alpha(@borders_color, 0.70);
   font-size: 11px;
   color: var(--text-2);
+  background: alpha(@window_fg_color, 0.025);
+}
+
+/* ── Search entry ─────────────────────────────────────────── */
+.search-entry {
+  border-radius: var(--radius-pill);
+  padding: var(--space-sm) var(--space-xl);
+  background: alpha(@view_bg_color, 0.88);
+  border: 1px solid alpha(@borders_color, 0.86);
+  min-height: 42px;
+  box-shadow: var(--shadow-sm);
+}
+.search-entry:focus-within {
+  border-color: @accent_bg_color;
+  box-shadow: 0 0 0 var(--focus-ring-width) var(--focus-ring-color);
+}
+
+/* ── Filter bar (chip container) ──────────────────────────── */
+.filter-bar {
+  /* The FlowBox is the actual GTK widget; we just add spacing
+   * around it so the chip row breathes. */
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.filter-bar > flowboxchild {
+  /* The pill chips need horizontal and vertical breathing room
+   * from the bar's edge. */
+  margin: var(--space-2xs) var(--space-xs);
+}
+.filter-bar > flowboxchild:first-child {
+  margin-left: 0;
+}
+.filter-bar > flowboxchild:last-child {
+  margin-right: 0;
 }
 
 /* ── Chips (pills) ────────────────────────────────────────── */
 .chip {
   border-radius: var(--radius-pill);
-  padding: 4px 12px;
+  padding: var(--space-sm) var(--space-lg);
   font-size: 11px;
   font-weight: 500;
   background: alpha(@accent_bg_color, 0.12);
   color: @accent_fg_color;
   border: 1px solid transparent;
-  min-height: 22px;
+  min-height: 28px;
   min-width: 0;
 }
 .chip:hover {
@@ -121,17 +241,85 @@ scrollbar slider:hover {
 .chip-warning { background: alpha(@warning_bg_color, 0.15); color: @warning_fg_color; }
 .chip-muted   { background: alpha(currentColor, 0.08);     color: @dim_label_fg_color; }
 
-/* ── Search entry ─────────────────────────────────────────── */
-.search-entry {
-  border-radius: var(--radius-pill);
-  padding: 4px 14px;
-  background: @view_bg_color;
-  border: 1px solid @borders_color;
-  min-height: 32px;
+/* ── List boxes ───────────────────────────────────────────── */
+.clipboard-list,
+.snippet-list {
+  background: transparent;
+  padding: var(--space-sm) var(--space-md) var(--space-lg);
 }
-.search-entry:focus-within {
-  border-color: @accent_bg_color;
-  box-shadow: 0 0 0 2px alpha(@accent_bg_color, 0.15);
+.clipboard-list > row {
+  border-radius: var(--radius-lg);
+  margin: var(--space-xs) 0;
+  padding: 0;
+}
+.clipboard-list > row:hover {
+  background: alpha(@accent_bg_color, 0.08);
+}
+.clipboard-list > row:selected {
+  background: alpha(@accent_bg_color, 0.20);
+}
+
+/* ── Item rows (the cute pill-shaped card) ─────────────────── */
+.item-row {
+  border-radius: var(--radius-lg);
+  padding: var(--space-lg) var(--space-xl);
+  margin: 0;
+  background: alpha(@card_bg_color, 0.74);
+  border: 1px solid alpha(@borders_color, 0.62);
+  box-shadow: var(--shadow-sm);
+}
+.item-row:hover {
+  background: alpha(@accent_bg_color, 0.10);
+  border-color: alpha(@accent_bg_color, 0.28);
+  box-shadow: var(--shadow-md);
+}
+.item-row.selected {
+  background: alpha(@accent_bg_color, 0.18);
+  border-color: alpha(@accent_bg_color, 0.38);
+  box-shadow: var(--shadow-md);
+}
+/* Sensitive red left border — set via JS in item_row.rs */
+.item-row.sensitive {
+  border-left: 3px solid var(--danger);
+}
+/* Clamp the AdwBin wrapper to a minimum size so the empty-list
+ * path stops emitting Gtk-WARNINGs about negative allocations. */
+.item-row-bin {
+  min-width: 0;
+  min-height: 0;
+}
+
+.item-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-0);
+}
+.item-subtitle {
+  font-size: 11px;
+  color: alpha(@window_fg_color, 0.68);
+}
+.item-row > .item-row-cluster {
+  /* Trailing chip cluster uses the spacing scale for gaps. */
+  spacing: var(--space-xs);
+  margin-left: var(--space-md);
+}
+
+/* ── Empty state ──────────────────────────────────────────── */
+.empty-state {
+  /* AdwStatusPage already centers its content; we just give it
+   * generous vertical padding so the illustration feels
+   * intentional rather than missing. */
+  padding: var(--space-2xl) var(--space-xl);
+  min-height: 240px;
+}
+.empty-state-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+.empty-state-description {
+  font-size: 12px;
+  color: var(--text-2);
 }
 
 /* ── Suggested / Destructive buttons ──────────────────────── */
@@ -163,19 +351,137 @@ button.destructive-action {
   background: alpha(@accent_bg_color, 0.15);
 }
 
-/* ── List boxes ───────────────────────────────────────────── */
-.clipboard-list,
-.snippet-list {
+/* ── Manager sidebar ─────────────────────────────────────── */
+/* The sidebar is a vertical `ListBox` of page rows (icon +
+ * label). The audit called out that the selected row had no
+ * pill chrome and the rows were visually dense; these rules
+ * give the selected row a clear pill background, balanced
+ * padding, and a stronger icon/label color so the active
+ * page is obvious at a glance. */
+list.sidebar {
   background: transparent;
+  padding: var(--space-sm) var(--space-xs);
 }
-.clipboard-list > row {
+list.sidebar > row {
   border-radius: var(--radius-md);
-  margin: 2px 0;
+  margin: var(--space-2xs) 0;
   padding: 0;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
-.clipboard-list > row:hover {
+list.sidebar > row:hover {
   background: alpha(@accent_bg_color, 0.06);
 }
-.clipboard-list > row:selected {
+list.sidebar > row:selected,
+list.sidebar > row:selected:hover {
   background: alpha(@accent_bg_color, 0.18);
+  box-shadow: var(--shadow-sm);
 }
+list.sidebar > row:selected image,
+list.sidebar > row:selected label {
+  color: @accent_fg_color;
+}
+list.sidebar > row > box {
+  /* The row's child is the icon+label hbox. We give it
+   * vertical padding so the icon and label line up with
+   * the rest of the spacing scale. */
+  padding: var(--space-sm) var(--space-lg);
+  spacing: var(--space-md);
+}
+list.sidebar > row image {
+  /* The symbolic icons get a consistent size so the sidebar
+   * looks balanced regardless of which icon the page
+   * happens to use. */
+  -gtk-icon-size: 18px;
+}
+
+/* ── Preview pane (manager right column) ─────────────────── */
+/* The preview pane was declared in the spec but had no CSS
+ * rules, so the right side of the manager window looked
+ * like an empty slab. This gives the pane a subtle surface
+ * tone, vertical padding, and a max width so very wide
+ * windows don't make the text content stretch. */
+.preview-pane {
+  background: alpha(@window_fg_color, 0.02);
+  padding: var(--space-xl);
+  border-left: 1px solid @borders_color;
+}
+.preview-pane .preview-text {
+  /* sourceview text: use the text-1 colour for body and
+   * a monospace font that respects the user's preferences. */
+  font-family: monospace;
+  font-size: 13px;
+  color: var(--text-1);
+  background: transparent;
+}
+.preview-pane .preview-image {
+  /* Cap the image preview so a 4K screenshot doesn't blow
+   * the right pane out to full window width. */
+  -gtk-icon-size: 320px;
+}
+.preview-pane .preview-empty {
+  /* The "Select an item to preview" state gets the same
+   * generous padding as the clipboard empty state so the
+   * two empty surfaces feel related. */
+  padding: var(--space-2xl) var(--space-xl);
+  min-height: 240px;
+}
+
+/* ── Sensitive redaction overlay ─────────────────────────── */
+/* The redacted overlay reuses `AdwStatusPage` (same widget
+ * as the empty state) but the visual treatment has to read
+ * as "shielded / locked", not as "missing content". The
+ * rules below paint a danger-tinted background, a
+ * bordered lock badge around the icon, and emphasise the
+ * title so the user understands this is intentional. */
+.preview-pane .preview-redacted {
+  /* Tinted surface so the overlay reads as a distinct
+   * state, not a blank panel. */
+  background: alpha(@error_bg_color, 0.06);
+  border-radius: var(--radius-lg);
+  border: 1px solid alpha(@error_bg_color, 0.18);
+  padding: var(--space-2xl) var(--space-xl);
+  margin: var(--space-xl);
+  min-height: 240px;
+}
+.preview-pane .preview-redacted image {
+  /* The lock icon gets tinted to match the danger colour
+   * so the visual cue is unambiguous. */
+  color: @error_fg_color;
+  -gtk-icon-size: 64px;
+}
+.preview-pane .preview-redacted .title {
+  color: @error_fg_color;
+  font-size: 16px;
+  font-weight: 600;
+}
+.preview-pane .preview-redacted .description {
+  color: var(--text-1);
+  font-size: 12px;
+  margin-top: var(--space-sm);
+}
+.preview-pane .preview-redacted button.suggested-action {
+  /* The Reveal button is the only call to action in the
+   * redacted state; keep it neutral (not suggested-action
+   * blue) so the danger palette is the only colour the
+   * user sees. */
+  background: alpha(@error_bg_color, 0.15);
+  color: @error_fg_color;
+  border: 1px solid alpha(@error_bg_color, 0.30);
+  margin-top: var(--space-lg);
+  padding: var(--space-sm) var(--space-xl);
+  border-radius: var(--radius-md);
+  font-weight: 600;
+}
+.preview-pane .preview-redacted button.suggested-action:hover {
+  background: alpha(@error_bg_color, 0.22);
+}
+.item-row.content-url { border-left: 3px solid @accent_color; }
+.item-row.content-color { border-left: 3px solid #c061cb; }
+.item-row.content-code, .item-row.content-json { border-left: 3px solid #33d17a; }
+.item-row.content-file, .item-row.content-image { border-left: 3px solid #f6d32d; }
+.item-row.content-secret { border-left: 3px solid @error_color; }
+.home-status-card { border-radius: 12px; background: alpha(@window_fg_color, 0.06); min-width: 180px; }
+.popup-action-rail { padding: 6px 12px; border-top: 1px solid alpha(@window_fg_color, 0.12); }
+.result-group-header { padding: 10px 8px 4px; font-weight: 700; opacity: 0.72; }

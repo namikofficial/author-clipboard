@@ -54,6 +54,7 @@ unsafe_code = "warn"
 [workspace.dependencies]
 # Shared dependencies (version managed here, used in crates)
 tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
@@ -106,6 +107,7 @@ sha2 = "0.10"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
+regex = "1"
 
 # MCP
 mcp-spec = "0.1"

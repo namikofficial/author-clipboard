@@ -67,7 +67,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                 "name": "author-clipboard",
                 "version": "0.1.0"
             },
-            "instructions": "Use clipboard.search to find items, clipboard.get to retrieve details. Sensitive items require confirm_sensitive=true on copy operations."
+            "instructions": "Use clipboard.search to find items and clipboard.get for redacted-safe details. Sensitive copy operations require confirm_sensitive=true."
         }),
 
         "tools/list" => {
@@ -90,12 +90,13 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                 }),
                 serde_json::json!({
                     "name": "clipboard.get",
-                    "description": "Get a clipboard item by ID",
+                    "description": "Get redacted-safe clipboard item metadata by ID",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "number"},
-                            "include_content": {"type": "boolean"}
+                            "id": {"type": "number"}
+                            ,"include_content": {"type": "boolean"}
+                            ,"confirm_sensitive": {"type": "boolean"}
                         },
                         "required": ["id"]
                     }
@@ -235,33 +236,50 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         filters: Some(filters),
                     }) {
                         Ok(resp) => {
-                            serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
+                            let data = redact_sensitive_mcp_data(resp.data);
+                            serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
                 "clipboard.get" => {
                     let id = arguments.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let _include_content = arguments
+                    let include_content = arguments
                         .get("include_content")
-                        .and_then(|v| v.as_bool())
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let confirmed = arguments
+                        .get("confirm_sensitive")
+                        .and_then(Value::as_bool)
                         .unwrap_or(false);
 
                     match client.send_command(&IpcCommand::GetItem { id }) {
                         Ok(resp) => {
-                            serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
+                            if sensitive_get_requires_confirmation(
+                                resp.data.as_ref(),
+                                include_content,
+                                confirmed,
+                            ) {
+                                return tool_error("SENSITIVE_CONFIRMATION_REQUIRED", "Full sensitive content requires confirm_sensitive=true on this request");
+                            }
+                            let data = if include_content && confirmed {
+                                resp.data
+                            } else {
+                                redact_sensitive_mcp_data(resp.data)
+                            };
+                            serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
                 "clipboard.copy" => {
                     let id = arguments.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let confirm_sensitive = arguments
+                        .get("confirm_sensitive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let mode_str = arguments
                         .get("mode")
                         .and_then(|v| v.as_str())
@@ -273,6 +291,24 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         _ => CopyMode::Copy,
                     };
 
+                    if !matches!(mode, CopyMode::CopyRedacted) {
+                        match client.send_command(&IpcCommand::GetItem { id }) {
+                            Ok(resp)
+                                if sensitive_copy_requires_confirmation(
+                                    resp.data.as_ref(),
+                                    mode,
+                                    confirm_sensitive,
+                                ) =>
+                            {
+                                return tool_error("SENSITIVE_CONFIRMATION_REQUIRED", "Sensitive clipboard copy requires confirm_sensitive=true on this request");
+                            }
+                            Err(e) => {
+                                return tool_error("IPC_ERROR", &e.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+
                     match client.send_command(&IpcCommand::Copy {
                         id,
                         mode,
@@ -281,9 +317,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         Ok(resp) => {
                             serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
@@ -294,9 +328,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         Ok(resp) => {
                             serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
@@ -307,9 +339,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         Ok(resp) => {
                             serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
@@ -321,16 +351,17 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         .unwrap_or(false);
 
                     if !confirm {
-                        return serde_json::json!({"isError": true, "content": [{"type": "text", "text": "confirm must be true"}]});
+                        return tool_error(
+                            "DESTRUCTIVE_CONFIRMATION_REQUIRED",
+                            "Delete requires confirm=true on this request",
+                        );
                     }
 
                     match client.send_command(&IpcCommand::Delete { id }) {
                         Ok(resp) => {
                             serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
@@ -338,18 +369,15 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                     Ok(resp) => {
                         serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
                     }
-                    Err(e) => {
-                        serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                    }
+                    Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                 },
 
                 "clipboard.list_snippets" => match client.send_command(&IpcCommand::ListSnippets) {
                     Ok(resp) => {
-                        serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
+                        let data = redact_sensitive_mcp_data(resp.data);
+                        serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&data).unwrap_or_default()}]})
                     }
-                    Err(e) => {
-                        serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                    }
+                    Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                 },
 
                 "clipboard.upsert_snippet" => {
@@ -366,9 +394,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         Ok(resp) => {
                             serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
@@ -380,22 +406,21 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         .unwrap_or(false);
 
                     if !confirm {
-                        return serde_json::json!({"isError": true, "content": [{"type": "text", "text": "confirm must be true"}]});
+                        return tool_error(
+                            "DESTRUCTIVE_CONFIRMATION_REQUIRED",
+                            "Snippet deletion requires confirm=true on this request",
+                        );
                     }
 
                     match client.send_command(&IpcCommand::DeleteSnippet { id }) {
                         Ok(resp) => {
                             serde_json::json!({"content": [{"type": "text", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
                         }
-                        Err(e) => {
-                            serde_json::json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]})
-                        }
+                        Err(e) => tool_error("IPC_ERROR", &e.to_string()),
                     }
                 }
 
-                _ => {
-                    serde_json::json!({"isError": true, "content": [{"type": "text", "text": format!("Unknown tool: {}", tool_name)}]})
-                }
+                _ => tool_error("UNKNOWN_TOOL", &format!("Unknown tool: {tool_name}")),
             }
         }
 
@@ -425,9 +450,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         offset: Some(0),
                         filters: None,
                     }) {
-                        Ok(resp) => {
-                            serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
-                        }
+                        Ok(resp) => resource_json(uri, redact_sensitive_mcp_data(resp.data)),
                         Err(e) => {
                             serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": e.to_string()}]})
                         }
@@ -447,18 +470,14 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         limit: Some(100),
                         filters: Some(filters),
                     }) {
-                        Ok(resp) => {
-                            serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
-                        }
+                        Ok(resp) => resource_json(uri, redact_sensitive_mcp_data(resp.data)),
                         Err(e) => {
                             serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": e.to_string()}]})
                         }
                     }
                 }
                 "snippets" => match client.send_command(&IpcCommand::ListSnippets) {
-                    Ok(resp) => {
-                        serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
-                    }
+                    Ok(resp) => resource_json(uri, redact_sensitive_mcp_data(resp.data)),
                     Err(e) => {
                         serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": e.to_string()}]})
                     }
@@ -474,9 +493,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                 _ if uri_path.starts_with("item/") => {
                     if let Ok(id) = uri_path.strip_prefix("item/").unwrap_or("").parse::<i64>() {
                         match client.send_command(&IpcCommand::GetItem { id }) {
-                            Ok(resp) => {
-                                serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&resp.data).unwrap_or_default()}]})
-                            }
+                            Ok(resp) => resource_json(uri, redact_sensitive_mcp_data(resp.data)),
                             Err(e) => {
                                 serde_json::json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": e.to_string()}]})
                             }
@@ -525,8 +542,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         filters: None,
                     }) {
                         Ok(resp) => {
-                            let items = resp
-                                .data
+                            let items = redact_sensitive_mcp_data(resp.data)
                                 .as_ref()
                                 .map(|d| serde_json::to_string(d).unwrap_or_default())
                                 .unwrap_or_default();
@@ -563,8 +579,7 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
                         filters: Some(filters),
                     }) {
                         Ok(resp) => {
-                            let items = resp
-                                .data
+                            let items = redact_sensitive_mcp_data(resp.data)
                                 .as_ref()
                                 .map(|d| serde_json::to_string(d).unwrap_or_default())
                                 .unwrap_or_default();
@@ -587,5 +602,177 @@ async fn handle_method(client: &IpcClient, method: &str, params: Option<Value>) 
         }
 
         _ => serde_json::json!({"error": format!("Unknown method: {}", method)}),
+    }
+}
+
+fn sensitive_copy_requires_confirmation(
+    item: Option<&Value>,
+    mode: CopyMode,
+    confirmed: bool,
+) -> bool {
+    !matches!(mode, CopyMode::CopyRedacted)
+        && !confirmed
+        && item
+            .and_then(|data| data.get("sensitive"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn sensitive_get_requires_confirmation(
+    item: Option<&Value>,
+    include_content: bool,
+    confirmed: bool,
+) -> bool {
+    include_content
+        && !confirmed
+        && item
+            .and_then(|data| data.get("sensitive"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn tool_error(code: &str, message: &str) -> Value {
+    let error = serde_json::json!({"code": code, "message": message});
+    serde_json::json!({
+        "isError": true,
+        "structuredContent": {"error": error.clone()},
+        "content": [{"type": "text", "text": error.to_string()}]
+    })
+}
+
+fn resource_json(uri: &str, data: Option<Value>) -> Value {
+    serde_json::json!({"contents": [{
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": serde_json::to_string(&data).unwrap_or_else(|_| "null".to_string())
+    }]})
+}
+
+fn redact_sensitive_mcp_data(mut data: Option<Value>) -> Option<Value> {
+    fn visit(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                let detected_secret = ["content", "plain_text", "preview"]
+                    .iter()
+                    .filter_map(|key| map.get(*key).and_then(Value::as_str))
+                    .any(|text| {
+                        author_clipboard_shared::sensitive::check_sensitivity(text).is_sensitive
+                    });
+                if map.get("sensitive").and_then(Value::as_bool) == Some(true) || detected_secret {
+                    for key in ["content", "plain_text", "preview"] {
+                        if map.contains_key(key) {
+                            map.insert(key.to_string(), Value::String("••••••••".to_string()));
+                        }
+                    }
+                }
+                for child in map.values_mut() {
+                    visit(child);
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(visit),
+            _ => {}
+        }
+    }
+
+    if let Some(value) = data.as_mut() {
+        visit(value);
+    }
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_copy_requires_per_request_confirmation() {
+        let item = serde_json::json!({"sensitive": true});
+        assert!(sensitive_copy_requires_confirmation(
+            Some(&item),
+            CopyMode::Copy,
+            false
+        ));
+        assert!(!sensitive_copy_requires_confirmation(
+            Some(&item),
+            CopyMode::Copy,
+            true
+        ));
+        assert!(!sensitive_copy_requires_confirmation(
+            Some(&item),
+            CopyMode::CopyRedacted,
+            false
+        ));
+    }
+
+    #[test]
+    fn ordinary_copy_does_not_require_sensitive_confirmation() {
+        let item = serde_json::json!({"sensitive": false});
+        assert!(!sensitive_copy_requires_confirmation(
+            Some(&item),
+            CopyMode::Copy,
+            false
+        ));
+    }
+
+    #[test]
+    fn full_sensitive_get_requires_per_request_confirmation() {
+        let item = serde_json::json!({"sensitive": true});
+        assert!(sensitive_get_requires_confirmation(
+            Some(&item),
+            true,
+            false
+        ));
+        assert!(!sensitive_get_requires_confirmation(
+            Some(&item),
+            false,
+            false
+        ));
+        assert!(!sensitive_get_requires_confirmation(
+            Some(&item),
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn mcp_output_redacts_sensitive_fields_recursively() {
+        let data = serde_json::json!({
+            "items": [{
+                "id": 7,
+                "sensitive": true,
+                "content": "raw-secret",
+                "plain_text": "raw-secret",
+                "preview": "raw-secret"
+            }]
+        });
+        let redacted = redact_sensitive_mcp_data(Some(data)).unwrap();
+        let item = &redacted["items"][0];
+        assert_eq!(item["content"], "••••••••");
+        assert_eq!(item["plain_text"], "••••••••");
+        assert_eq!(item["preview"], "••••••••");
+        assert_eq!(item["id"], 7);
+        assert!(!redacted.to_string().contains("raw-secret"));
+    }
+
+    #[test]
+    fn mcp_output_redetects_secret_even_when_flag_is_false() {
+        let raw = "AKIAIOSFODNN7EXAMPLE";
+        let data = serde_json::json!({"items": [{"sensitive": false, "content": raw}]});
+        let redacted = redact_sensitive_mcp_data(Some(data)).unwrap();
+        assert_eq!(redacted["items"][0]["content"], "••••••••");
+        assert!(!redacted.to_string().contains(raw));
+    }
+
+    #[test]
+    fn machine_error_has_stable_code_and_never_echoes_secret() {
+        let error = tool_error(
+            "SENSITIVE_CONFIRMATION_REQUIRED",
+            "Full sensitive content requires confirmation",
+        );
+        assert_eq!(
+            error["structuredContent"]["error"]["code"],
+            "SENSITIVE_CONFIRMATION_REQUIRED"
+        );
+        assert!(!error.to_string().contains("AKIAIOSFODNN7EXAMPLE"));
     }
 }

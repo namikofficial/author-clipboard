@@ -15,27 +15,38 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use author_clipboard_shared::types::{ClipboardItem, ContentType};
+use author_clipboard_shared::view::ItemViewModel;
 
 use super::chip::{Chip, ChipStyle};
 
 /// Cute display row for a single clipboard item.
 pub struct ItemRow {
+    id: i64,
     row: ListBoxRow,
     title: Label,
     subtitle: Label,
     pin_chip: Chip,
     star_chip: Chip,
     sensitive_chip: Chip,
+    type_chip: Chip,
+    /// The inner `adw::Bin` wrapper. We keep a handle so we can
+    /// toggle the `sensitive` CSS class without traversing the
+    /// widget tree at every `bind`.
+    frame: adw::Bin,
 }
 
 impl ItemRow {
     /// Build a new row from a [`ClipboardItem`].
+    #[allow(unsafe_code)]
     pub fn new(item: &ClipboardItem) -> Self {
         let row = ListBoxRow::new();
         row.set_hexpand(true);
         row.set_vexpand(false);
         row.set_selectable(true);
         row.set_activatable(true);
+        // Keep the stable database identity on the GTK row itself. This is
+        // deliberately independent of the row's transient ListBox index.
+        unsafe { row.set_data("author-clipboard-item-id", item.id) };
 
         // ── Title (top line) ────────────────────────────────────
         let title = Label::builder()
@@ -49,7 +60,7 @@ impl ItemRow {
         title.add_css_class("item-title");
         title.set_xalign(0.0);
         title.set_hexpand(true);
-        title.set_lines(2);
+        title.set_lines(3);
 
         // ── Subtitle (meta line) ────────────────────────────────
         let subtitle = Label::builder()
@@ -60,11 +71,11 @@ impl ItemRow {
         subtitle.add_css_class("item-subtitle");
         subtitle.set_xalign(0.0);
         subtitle.set_hexpand(true);
-        subtitle.set_lines(1);
+        subtitle.set_lines(2);
 
         let text_col = GtkBox::builder()
             .orientation(gtk4::Orientation::Vertical)
-            .spacing(2)
+            .spacing(crate::theme::spacing::SPACE_2XS)
             .hexpand(true)
             .halign(gtk4::Align::Fill)
             .build();
@@ -74,13 +85,16 @@ impl ItemRow {
         // ── Trailing chips: pin / star / sensitive ─────────────
         let chips_col = GtkBox::builder()
             .orientation(gtk4::Orientation::Horizontal)
-            .spacing(4)
+            .spacing(crate::theme::spacing::SPACE_XS)
             .halign(gtk4::Align::End)
             .valign(gtk4::Align::Center)
             .build();
+        chips_col.add_css_class("item-row-cluster");
         let pin_chip = Chip::new("📌", ChipStyle::Success);
         let star_chip = Chip::new("⭐", ChipStyle::Warning);
         let sensitive_chip = Chip::new("🔒 sensitive", ChipStyle::Danger);
+        let type_chip = Chip::new("text", ChipStyle::Muted);
+        chips_col.append(type_chip.widget());
         chips_col.append(pin_chip.widget());
         chips_col.append(star_chip.widget());
         chips_col.append(sensitive_chip.widget());
@@ -88,7 +102,7 @@ impl ItemRow {
         // ── Outer row: text + trailing chips ───────────────────
         let hbox = GtkBox::builder()
             .orientation(gtk4::Orientation::Horizontal)
-            .spacing(8)
+            .spacing(crate::theme::spacing::SPACE_MD)
             .build();
         hbox.append(&text_col);
         hbox.append(&chips_col);
@@ -98,19 +112,26 @@ impl ItemRow {
         // a red left border for sensitive items via CSS class.
         let frame = adw::Bin::new();
         frame.set_child(Some(&hbox));
+        // `item-row` is the outer pill chrome; `item-row-bin` is
+        // the inner AdwBin clamp that silences the empty-list
+        // Gtk-WARNINGs about negative allocations.
         frame.add_css_class("item-row");
+        frame.add_css_class("item-row-bin");
         frame.set_hexpand(true);
         frame.set_vexpand(false);
 
         row.set_child(Some(&frame));
 
         let mut me = Self {
+            id: item.id,
             row,
             title,
             subtitle,
             pin_chip,
             star_chip,
             sensitive_chip,
+            type_chip,
+            frame,
         };
         me.bind(item);
         me
@@ -119,7 +140,9 @@ impl ItemRow {
     /// Re-bind this row to a different [`ClipboardItem`]. Used by
     /// the `gio::ListStore` recycling path so widget churn is zero
     /// during scroll.
+    #[allow(clippy::too_many_lines)]
     pub fn bind(&mut self, item: &ClipboardItem) {
+        let view = ItemViewModel::from(item);
         // ── Title ─────────────────────────────────────────────
         let display_text = if item.sensitive {
             item.redacted_preview
@@ -162,8 +185,8 @@ impl ItemRow {
         };
         self.title.set_text(&display_text);
 
-        // ── Subtitle: content-type · mime · age · chars/words ─
-        let chars = item.content.len();
+        // ── Subtitle: type · age · mime · chars/words ─────────
+        let chars = item.content.chars().count();
         let words = item.content.split_whitespace().count();
         let mime_short = item
             .mime_type
@@ -171,15 +194,66 @@ impl ItemRow {
             .next()
             .unwrap_or(&item.mime_type)
             .to_string();
+        let age = author_clipboard_shared::picker::format_age(&item.timestamp);
+        let type_label = match item.content_type {
+            ContentType::Text => "text",
+            ContentType::Html => "html",
+            ContentType::Image => "image",
+            ContentType::Files => "files",
+        };
         let subtitle = match item.content_type {
             ContentType::Text | ContentType::Html | ContentType::Files => {
-                format!("{mime_short}  ·  {chars} chars  ·  {words} words")
+                format!(
+                    "{type_label}  ·  {age}  ·  {mime_short}  ·  {chars} chars  ·  {words} words"
+                )
             }
-            ContentType::Image => mime_short,
+            ContentType::Image => format!("{type_label}  ·  {age}  ·  {mime_short}"),
         };
         self.subtitle.set_text(&subtitle);
 
         // ── Pin / Star / Sensitive chips ──────────────────────
+        self.type_chip.set_text(view.presentation.label());
+        self.frame.set_tooltip_text(Some(&format!(
+            "{} clipboard item · {}",
+            view.presentation.label(),
+            if view.sensitive { "protected" } else { "local" }
+        )));
+        for class in [
+            "content-url",
+            "content-color",
+            "content-code",
+            "content-json",
+            "content-file",
+            "content-image",
+            "content-secret",
+        ] {
+            self.frame.remove_css_class(class);
+        }
+        let presentation_class = match view.presentation {
+            author_clipboard_shared::presentation::ContentPresentation::Url { .. } => "content-url",
+            author_clipboard_shared::presentation::ContentPresentation::Color { .. } => {
+                "content-color"
+            }
+            author_clipboard_shared::presentation::ContentPresentation::Code { .. } => {
+                "content-code"
+            }
+            author_clipboard_shared::presentation::ContentPresentation::Json { .. } => {
+                "content-json"
+            }
+            author_clipboard_shared::presentation::ContentPresentation::File { .. } => {
+                "content-file"
+            }
+            author_clipboard_shared::presentation::ContentPresentation::Image { .. } => {
+                "content-image"
+            }
+            author_clipboard_shared::presentation::ContentPresentation::Secret { .. } => {
+                "content-secret"
+            }
+            _ => "",
+        };
+        if !presentation_class.is_empty() {
+            self.frame.add_css_class(presentation_class);
+        }
         if item.pinned {
             self.pin_chip.widget().set_visible(true);
         } else {
@@ -197,21 +271,27 @@ impl ItemRow {
         }
 
         // ── CSS class for sensitive red border ───────────────
-        let frame = self
-            .row
-            .child()
-            .and_downcast::<adw::Bin>()
-            .expect("row has a Bin frame");
         if item.sensitive {
-            frame.add_css_class("sensitive");
+            self.frame.add_css_class("sensitive");
         } else {
-            frame.remove_css_class("sensitive");
+            self.frame.remove_css_class("sensitive");
         }
     }
 
     /// Borrow the underlying [`ListBoxRow`] for adding to a list.
     pub fn row(&self) -> &ListBoxRow {
         &self.row
+    }
+
+    /// Stable database ID carried by this row.
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    /// Read the stable database ID carried by a GTK row.
+    #[allow(unsafe_code)]
+    pub fn id_from_row(row: &ListBoxRow) -> Option<i64> {
+        unsafe { row.data::<i64>("author-clipboard-item-id") }.map(|id| unsafe { *id.as_ref() })
     }
 }
 

@@ -3,6 +3,7 @@
 //! Watches for clipboard changes via the Wayland wlr-data-control protocol
 //! and stores them in a local `SQLite` database.
 
+use std::io::Write;
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +27,14 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
     zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
 };
+
+fn truncate_preview(content: &str, max_chars: usize) -> String {
+    if content.chars().count() > max_chars {
+        format!("{}...", content.chars().take(max_chars).collect::<String>())
+    } else {
+        content.to_string()
+    }
+}
 
 /// Tracks MIME types offered by a clipboard data offer.
 #[derive(Debug, Default)]
@@ -51,6 +60,8 @@ struct AppState {
     config: Config,
     /// Encryption manager for sensitive content at rest (shared via Arc).
     encryption_manager: Arc<Option<EncryptionManager>>,
+    /// Monotonic snapshot revision shared with the IPC query boundary.
+    revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl AppState {
@@ -58,6 +69,7 @@ impl AppState {
         db: Database,
         config: Config,
         encryption_manager: Arc<Option<EncryptionManager>>,
+        revision: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         Self {
             manager: None,
@@ -68,6 +80,7 @@ impl AppState {
             db,
             config,
             encryption_manager,
+            revision,
         }
     }
 
@@ -84,17 +97,56 @@ impl AppState {
 
     /// Insert a clipboard item, encrypting it at rest if sensitive and encryption is enabled.
     fn insert_item(&self, item: &ClipboardItem) -> anyhow::Result<i64> {
-        if self.config.encrypt_sensitive && item.sensitive {
-            if let Some(ref manager) = *self.encryption_manager {
-                return self
-                    .db
-                    .insert_with_encryption(item, manager, true)
-                    .map_err(|e| anyhow::anyhow!("Encryption insert failed: {e}"));
-            }
+        let ignore_path = self.config.data_dir.join(".ignore-next-copy");
+        if ignore_path.exists() && std::fs::remove_file(&ignore_path).is_ok() {
+            info!("Consumed ignore-next-copy request");
+            return Ok(0);
         }
-        self.db
-            .insert_or_bump(item, self.config.dedup_window_seconds)
-            .map_err(|e| anyhow::anyhow!("DB insert failed: {e}"))
+        let mut ruled_item = item.clone();
+        match author_clipboard_shared::rules::evaluate(
+            &self.config.capture_rules,
+            &item.content,
+            &item.mime_type,
+            item.source_app.as_deref(),
+        ) {
+            Some(author_clipboard_shared::rules::CaptureRuleAction::Ignore) => {
+                info!("Clipboard capture ignored by configured rule");
+                return Ok(0);
+            }
+            Some(author_clipboard_shared::rules::CaptureRuleAction::ForceSensitive) => {
+                ruled_item.sensitive = true;
+            }
+            Some(author_clipboard_shared::rules::CaptureRuleAction::Tag { tag }) => {
+                warn!(tag, "Capture-rule tags are not persisted by this schema");
+            }
+            None => {}
+        }
+        let item = &ruled_item;
+        let result = if self.config.encrypt_sensitive && item.sensitive {
+            if let Some(ref manager) = *self.encryption_manager {
+                self.db
+                    .insert_with_encryption(item, manager, true)
+                    .map_err(|e| anyhow::anyhow!("Encryption insert failed: {e}"))
+            } else {
+                self.db
+                    .insert_or_bump(item, self.config.dedup_window_seconds)
+                    .map_err(|e| anyhow::anyhow!("DB insert failed: {e}"))
+            }
+        } else {
+            self.db
+                .insert_or_bump(item, self.config.dedup_window_seconds)
+                .map_err(|e| anyhow::anyhow!("DB insert failed: {e}"))
+        };
+        if result.is_ok() {
+            let revision = self
+                .revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let _ = std::fs::write(
+                self.config.data_dir.join(".history_revision"),
+                revision.saturating_add(1).to_string(),
+            );
+        }
+        result
     }
 
     /// Read raw bytes from a clipboard offer via a pipe.
@@ -295,13 +347,17 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for AppState {
                                     || state.config.is_content_denied(&html_content)
                                 {
                                     debug!("Content blocked by denylist rules, skipping");
+                                } else if state.config.is_app_denied(None) {
+                                    // wlr-data-control does not currently expose
+                                    // source-app info; this branch is
+                                    // forward-compatible — see
+                                    // specs/features/025-phase15-denylist/09-decisions.md
+                                    debug!("Content blocked by app denylist, skipping");
                                 } else {
-                                    let preview = if plain_text.len() > 80 {
-                                        format!("{}...", &plain_text[..80])
-                                    } else if plain_text.is_empty() {
+                                    let preview = if plain_text.is_empty() {
                                         "HTML content".to_string()
                                     } else {
-                                        plain_text.clone()
+                                        truncate_preview(&plain_text, 80)
                                     };
 
                                     let item =
@@ -336,6 +392,9 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for AppState {
                                     || state.config.is_content_denied(&file_list)
                                 {
                                     debug!("Content blocked by denylist rules, skipping");
+                                } else if state.config.is_app_denied(None) {
+                                    // See deviation note above; currently a no-op.
+                                    debug!("Content blocked by app denylist, skipping");
                                 } else {
                                     let file_count = file_list
                                         .lines()
@@ -376,12 +435,11 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for AppState {
                                     || state.config.is_content_denied(&content)
                                 {
                                     debug!("Content blocked by denylist rules, skipping");
+                                } else if state.config.is_app_denied(None) {
+                                    // See deviation note above; currently a no-op.
+                                    debug!("Content blocked by app denylist, skipping");
                                 } else {
-                                    let preview = if content.len() > 80 {
-                                        format!("{}...", &content[..80])
-                                    } else {
-                                        content.clone()
-                                    };
+                                    let preview = truncate_preview(&content, 80);
 
                                     let item = ClipboardItem::new_text(content.clone());
 
@@ -510,6 +568,7 @@ struct IpcHandlerState {
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
     next_sub_id: Arc<Mutex<u64>>,
     encryption_manager: Arc<Option<EncryptionManager>>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl IpcHandlerState {
@@ -518,6 +577,7 @@ impl IpcHandlerState {
         config: Config,
         data_dir: std::path::PathBuf,
         encryption_manager: Arc<Option<EncryptionManager>>,
+        revision: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         let visibility_path = data_dir.join(".visibility_toggle");
         Self {
@@ -528,6 +588,7 @@ impl IpcHandlerState {
             subscriptions: Arc::new(Mutex::new(Vec::new())),
             next_sub_id: Arc::new(Mutex::new(1)),
             encryption_manager,
+            revision,
         }
     }
 
@@ -555,7 +616,7 @@ impl IpcHandlerState {
     }
 
     /// Handle an IPC request and return the response.
-    fn handle_request(&self, request: &IpcRequest) -> IpcResponse {
+    fn handle_request(&mut self, request: &IpcRequest) -> IpcResponse {
         // Check version compatibility
         if request.version != IPC_VERSION {
             return IpcResponse::err_with_min_version(
@@ -581,7 +642,7 @@ impl IpcHandlerState {
     }
 
     #[allow(clippy::too_many_lines, unused_variables)]
-    fn handle_command(&self, cmd: IpcCommand) -> IpcResponse {
+    fn handle_command(&mut self, cmd: IpcCommand) -> IpcResponse {
         match cmd {
             // ── Visibility ────────────────────────────────────────────────
             IpcCommand::Toggle => {
@@ -697,6 +758,7 @@ impl IpcHandlerState {
                     "offset": offset,
                     "limit": limit,
                     "has_more": offset + items.len() < total,
+                    "revision": self.revision.load(std::sync::atomic::Ordering::Acquire),
                 }))
             }
             IpcCommand::GetItem { id } => {
@@ -737,6 +799,7 @@ impl IpcHandlerState {
                     "offset": 0,
                     "limit": limit.unwrap_or(50),
                     "has_more": false,
+                    "revision": self.revision.load(std::sync::atomic::Ordering::Acquire),
                 }))
             }
             IpcCommand::GetStats => {
@@ -855,6 +918,22 @@ impl IpcHandlerState {
                     Err(e) => IpcResponse::err("COPY_ERROR", format!("Failed to copy: {e}")),
                 }
             }
+            IpcCommand::Transform {
+                content,
+                transform,
+                sensitive,
+                confirm_sensitive,
+            } => {
+                match author_clipboard_shared::transform::apply(
+                    &content,
+                    &transform,
+                    sensitive,
+                    confirm_sensitive,
+                ) {
+                    Ok(output) => IpcResponse::ok(serde_json::json!({ "output": output })),
+                    Err(error) => IpcResponse::err("transform_failed", error.to_string()),
+                }
+            }
             IpcCommand::Pin { id } => {
                 let db = self.db.lock().unwrap();
                 if let Err(e) = db.set_pinned(id, true) {
@@ -916,6 +995,16 @@ impl IpcHandlerState {
                 );
                 IpcResponse::ok(serde_json::json!({"deleted_count": count}))
             }
+            IpcCommand::IgnoreNextCopy => {
+                let path = self.config.data_dir.join(".ignore-next-copy");
+                match std::fs::write(path, "armed") {
+                    Ok(()) => IpcResponse::ok(serde_json::json!({ "armed": true })),
+                    Err(error) => IpcResponse::err(
+                        "IO_ERROR",
+                        format!("Failed to arm ignore-next-copy: {error}"),
+                    ),
+                }
+            }
 
             // ── Snippets ──────────────────────────────────────────────────
             IpcCommand::ListSnippets => {
@@ -975,6 +1064,57 @@ impl IpcHandlerState {
                 }
                 self.broadcast("SnippetDeleted", &serde_json::json!({"id": id}));
                 IpcResponse::ok(serde_json::json!({"deleted_id": id}))
+            }
+            IpcCommand::RenderSnippet { id } => {
+                let snippet = {
+                    let db = self.db.lock().unwrap();
+                    match db.get_snippet(id) {
+                        Ok(Some(s)) => s,
+                        Ok(None) => {
+                            return IpcResponse::err(
+                                "SNIPPET_NOT_FOUND",
+                                format!("No snippet with id={id}"),
+                            );
+                        }
+                        Err(e) => {
+                            return IpcResponse::err(
+                                "DB_ERROR",
+                                format!("Failed to load snippet {id}: {e}"),
+                            );
+                        }
+                    }
+                };
+                // `${clipboard}` is not populated here because the IPC
+                // handler doesn't share state with the Wayland capture
+                // loop. Picker preview uses `render_now` (no clipboard)
+                // anyway. A follow-up can plumb `last_content` through
+                // a shared Arc when needed — see
+                // specs/features/026-snippet-templates/09-decisions.md.
+                let ctx = author_clipboard_shared::template::RenderContext {
+                    now: None, // render() falls back to Utc::now()
+                    clipboard: None,
+                    user: std::env::var("USER")
+                        .ok()
+                        .or_else(|| std::env::var("LOGNAME").ok()),
+                    hostname: std::env::var("HOSTNAME").ok(),
+                };
+                let (rendered, cursor_offset) =
+                    match author_clipboard_shared::snippet_template::expand(
+                        &snippet.content,
+                        &ctx,
+                        None,
+                        false,
+                        false,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            return IpcResponse::err("SNIPPET_TEMPLATE_INVALID", error.to_string())
+                        }
+                    };
+                IpcResponse::ok(serde_json::json!({
+                    "content": rendered,
+                    "cursor_offset": cursor_offset,
+                }))
             }
 
             // ── Collections ──────────────────────────────────────────────
@@ -1093,6 +1233,8 @@ impl IpcHandlerState {
                 "dedup_window_seconds": self.config.dedup_window_seconds,
                 "mime_denylist": self.config.mime_denylist,
                 "content_denylist": self.config.content_denylist,
+                "content_pattern_mode": self.config.content_pattern_mode,
+                "app_denylist": self.config.app_denylist,
                 "picker": {
                     "default_mode": self.config.picker.default_mode,
                     "default_source": self.config.picker.default_source,
@@ -1105,11 +1247,13 @@ impl IpcHandlerState {
                     "height": self.config.picker.height,
                 },
             })),
-            IpcCommand::UpdateConfig { config } => {
-                // For now, just acknowledge - full config update would require persisting
-                let updated_keys =
-                    serde_json::from_value::<Vec<String>>(config.clone()).unwrap_or_default();
-                IpcResponse::ok(serde_json::json!({ "updated_keys": updated_keys }))
+            IpcCommand::UpdateConfig { .. } => {
+                // The UI has already persisted config.json. Reload it to pick
+                // up the new settings (ttl_seconds, max_items, etc.).
+                let new_config = Config::load();
+                tracing::info!("reloading config after UpdateConfig");
+                self.config = new_config;
+                IpcResponse::ok(serde_json::json!({ "reloaded": true }))
             }
             IpcCommand::ToggleStar { id } => {
                 let db = self.db.lock().unwrap();
@@ -1151,11 +1295,7 @@ impl IpcHandlerState {
                 (
                     item.content.clone(),
                     item.plain_text.clone().unwrap_or_default(),
-                    if item.content.len() > 80 {
-                        format!("{}...", &item.content[..80])
-                    } else {
-                        item.content.clone()
-                    },
+                    truncate_preview(&item.content, 80),
                     item.encrypted,
                 )
             };
@@ -1168,6 +1308,7 @@ impl IpcHandlerState {
             "content_type": item.content_type.as_str(),
             "timestamp": item.timestamp.to_rfc3339(),
             "pinned": item.pinned,
+            "starred": item.starred,
             "source_app": item.source_app,
             "sensitive": item.sensitive,
             "encrypted": encrypted,
@@ -1179,7 +1320,7 @@ impl IpcHandlerState {
 
 /// Spawn a background thread running the IPC server that listens for
 /// toggle/show/hide commands and writes a visibility signal file for the applet.
-fn spawn_ipc_server(state: IpcHandlerState) {
+fn spawn_ipc_server(mut state: IpcHandlerState) {
     std::thread::spawn(move || {
         let server = match IpcServer::bind() {
             Ok(s) => {
@@ -1196,8 +1337,12 @@ fn spawn_ipc_server(state: IpcHandlerState) {
         };
 
         loop {
-            match server.accept() {
-                Ok(msg) => {
+            match server.accept_stream() {
+                Ok((mut stream, msg)) => {
+                    let request_id = match &msg {
+                        IpcMessage::Request(request) => request.request_id,
+                        _ => None,
+                    };
                     let response = match &msg {
                         // Handle legacy messages
                         IpcMessage::Toggle | IpcMessage::Show | IpcMessage::Hide => {
@@ -1236,6 +1381,8 @@ fn spawn_ipc_server(state: IpcHandlerState) {
                         IpcMessage::Request(request) => {
                             debug!("IPC request: cmd={}", request.cmd);
                             let response = state.handle_request(request);
+                            let mut response = response;
+                            response.request_id = request_id;
                             Some(IpcMessage::Response(response))
                         }
                         _ => {
@@ -1245,8 +1392,16 @@ fn spawn_ipc_server(state: IpcHandlerState) {
                     };
 
                     if let Some(resp) = response {
-                        // For now, responses are logged but not sent back on legacy messages
-                        debug!("IPC response: {resp:?}");
+                        match serde_json::to_string(&resp) {
+                            Ok(json) => {
+                                if let Err(error) =
+                                    writeln!(stream, "{json}").and_then(|()| stream.flush())
+                                {
+                                    debug!(?error, "failed to write IPC response");
+                                }
+                            }
+                            Err(error) => debug!(?error, "failed to serialize IPC response"),
+                        }
                     }
                 }
                 Err(e) => {
@@ -1265,6 +1420,7 @@ impl Drop for PidFileGuard {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<()> {
     Config::save_default_if_missing().context("Failed to initialize config file")?;
     let config = Config::load();
@@ -1348,11 +1504,13 @@ fn run() -> Result<()> {
         Arc::new(None)
     };
 
+    let revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let ipc_state = IpcHandlerState::new(
         ipc_db,
         config.clone(),
         config.data_dir.clone(),
         Arc::clone(&encryption_manager),
+        Arc::clone(&revision),
     );
     spawn_ipc_server(ipc_state);
 
@@ -1366,7 +1524,7 @@ fn run() -> Result<()> {
     let mut event_queue: EventQueue<AppState> = conn.new_event_queue();
     let qh = event_queue.handle();
 
-    let mut state = AppState::new(db, config, Arc::clone(&encryption_manager));
+    let mut state = AppState::new(db, config, Arc::clone(&encryption_manager), revision);
 
     // Trigger global advertisement
     display.get_registry(&qh, ());

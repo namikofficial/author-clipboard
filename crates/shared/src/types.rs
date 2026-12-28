@@ -275,8 +275,8 @@ impl ClipboardItem {
                     // calling this, but we still produce a safe
                     // preview (first 80 chars) for accidental calls.
                     let trimmed = self.content.trim();
-                    if trimmed.len() > 80 {
-                        format!("{}…", &trimmed[..80])
+                    if trimmed.chars().count() > 80 {
+                        format!("{}…", trimmed.chars().take(80).collect::<String>())
                     } else {
                         trimmed.to_string()
                     }
@@ -365,6 +365,19 @@ pub struct Snippet {
 pub struct Collection {
     pub id: String,
     pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A saved query filter preset.
+///
+/// Allows users to save named filter combinations like
+/// `type:text pinned:true` for quick access.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedFilter {
+    pub id: i64,
+    pub name: String,
+    pub query: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

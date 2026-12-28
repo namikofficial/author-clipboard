@@ -2,9 +2,12 @@
 
 > Development roadmap and technical specifications for the COSMIC-native clipboard manager with wlroots compositor support
 
-**Document Version:** 1.3.1
-**Last Updated:** June 8, 2026
+**Document Version:** 1.3.2
+**Last Updated:** June 19, 2026
 **Project Status:** Phase 19 implementation complete on `dev` — pre-release, targeting `0.6.0`. Latest **released** version: `v0.3.1` on `main`. See [`SECURITY.md`](../SECURITY.md) and [`CHANGELOG.md`](../CHANGELOG.md) for the authoritative split.
+
+> The unified GTK4 UI rewrite tracked in [`specs/features/023-unified-gtk4-ui/`](specs/features/023-unified-gtk4-ui/) is now complete on `dev`, and `just verify` is green.
+> The next tactical pass is the native power-user revamp, tracked in [`specs/features/027-native-power-user-revamp/`](specs/features/027-native-power-user-revamp/). The narrower UI cohesion work in [`specs/features/024-ui-cohesion-polish/`](specs/features/024-ui-cohesion-polish/) remains a visual-system sub-slice of that broader plan.
 
 > **Read first**
 > This document describes the development plan and the implementation
@@ -539,6 +542,8 @@ CREATE INDEX idx_pinned ON clipboard_items(pinned);
 | SECURITY.md | ✅ Complete | Threat model, encryption details, sensitive detection, disclosure policy |
 | CODEOWNERS | ✅ Complete | `.github/CODEOWNERS` for contribution area ownership |
 | Screen lock detection | ✅ Complete | `loginctl` and D-Bus `org.freedesktop.ScreenSaver` support |
+| Regex denylist (Phase 15) | ✅ Complete | `ContentPatternMode::Regex` via `regex` crate, lazy compile cache, fail-open on invalid patterns. Spec: [`specs/features/025-phase15-denylist/`](../specs/features/025-phase15-denylist/) |
+| Source-app denylist (Phase 15) | ✅ Complete (forward-compatible) | `app_denylist` config + `is_app_denied` matcher; wired into capture path. Currently a no-op because `wlr-data-control` does not expose source-app info. See [`specs/features/025-phase15-denylist/09-decisions.md`](../specs/features/025-phase15-denylist/09-decisions.md) |
 
 ### Completed Milestones
 
@@ -555,9 +560,11 @@ CREATE INDEX idx_pinned ON clipboard_items(pinned);
 - ✅ SECURITY.md, CODEOWNERS, screen lock detection (Phase 14)
 - ✅ Phase 18: Distribution packaging & release artifacts (AUR, Flatpak, AppImage, Nix)
 - ✅ Phase 19: Hyprland-native UX & wlroots polish (Waybar module, AUR package, Nix flake, demo docs)
+- ✅ Phase 15 partial: regex denylist + `app_denylist` (see note above re: Wayland limitation)
 
 ### Next Milestones
 
+- **Immediate revamp track**: Native power-user revamp (`specs/features/027-native-power-user-revamp/`)
 - **Phase 15**: Automation rules, snippets, OCR
 - **Phase 16**: Image enhancements, X11 fallback
 - **Phase 17**: Self-hosted E2EE sync
@@ -592,7 +599,7 @@ CREATE INDEX idx_pinned ON clipboard_items(pinned);
 - [ ] Search results accurate and fast
 - [ ] Global shortcut works in all applications
 - [ ] Image thumbnails display correctly
-- [ ] Expression pickers fully functional
+- [x] Expression pickers fully functional (search, category filtering, copy, persistent recents)
 
 #### Quality
 - [ ] Zero data loss in normal operation
@@ -685,6 +692,10 @@ CREATE INDEX idx_pinned ON clipboard_items(pinned);
 | Phase 18 | 1 week | Distribution packaging & releases | ✅ Complete |
 | Phase 19 | 1 week | Hyprland-native UX & wlroots polish | ✅ Complete |
 | Phase 20 | TBD | Community & growth | 📋 Planned |
+| Phase 21 | Complete | Collections manager UI | ✅ Complete (automated coverage; compositor smoke pending) |
+| Phase 22 | Complete | Advanced expression pickers | ✅ Complete (automated coverage; compositor smoke pending) |
+| Phase 23 | Complete | Rich-content completion | ✅ Complete (headless coverage; display tests remain environment-dependent) |
+| Phase 25 | In progress | Wayland Clipboard Command Center | 🔄 Integrated core; release checklist/manual compositor evidence pending |
 
 ---
 
@@ -699,10 +710,10 @@ The project is committed to remaining open-source and free. The following planne
 
 Planned Deliverables
 - [x] "Never store" rules: MIME type denylist and simple content pattern exclusion rules
-- [ ] Full regex denylist support, if needed beyond the current simple prefix/suffix/substring matching
-- [ ] Clipboard ignore rules by source application (where Wayland allows)
+- [x] Full regex denylist support (`content_pattern_mode: "regex"` — uses `regex` crate, lazy compile cache, fail-open on invalid patterns). See [`specs/features/025-phase15-denylist/`](../specs/features/025-phase15-denylist/).
+- [x] Clipboard ignore rules by source application (`app_denylist` config + `is_app_denied` matcher; **forward-compatible only today** — the `wlr-data-control` protocol does not expose source-app metadata to the daemon, so the rule currently never matches. The matcher is wired into the capture path and will activate as soon as a compositor exposes source-app info via `ext-data-control-v1` or similar. See [`specs/features/025-phase15-denylist/09-decisions.md`](../specs/features/025-phase15-denylist/09-decisions.md).)
 - [ ] Encrypted export/import (password-protected JSON backup)
-- [ ] Snippets & templates with token replacement and preview
+- [x] Snippets & templates with token replacement and preview (`${name}` substitution via `shared::template`, `RenderSnippet` IPC, `author-clipboard-ctl expand-snippet` CLI, live preview in the GTK4 snippets page). See [`specs/features/026-snippet-templates/`](../specs/features/026-snippet-templates/). Interactive prompts for missing variables and shell-style command substitution are intentionally out of scope (see [`09-decisions.md`](../specs/features/026-snippet-templates/09-decisions.md)).
 - [ ] Per-item hotkeys and multi-step paste macros
 - [ ] OCR pipeline (Tesseract or Rust bindings) and confidence UI for images
 
@@ -778,5 +789,5 @@ Planned Deliverables
 - [ ] Accessibility automation tests (a11y CI checks)
 
 **Document Status:** Living document, updated as project evolves
-**Last Review:** Phase 19 complete — Waybar module, AUR package, Nix flake, demo docs (June 8, 2026)
+**Last Review:** Native power-user revamp umbrella spec added in `specs/features/027-native-power-user-revamp/` (June 19, 2026)
 **Maintained by:** Project team

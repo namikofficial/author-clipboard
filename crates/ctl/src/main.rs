@@ -3,9 +3,12 @@ use author_clipboard_shared::clipboard;
 use author_clipboard_shared::compositor::{detect_display_server, probe_wayland_protocols};
 use author_clipboard_shared::config::Config;
 use author_clipboard_shared::db::Database;
+use author_clipboard_shared::import_export::{self, ExportMode};
 use author_clipboard_shared::ipc::{CopyMode, IpcClient, IpcCommand, IpcMessage};
 use author_clipboard_shared::picker::{self, PickerAction, PickerOptions, PickerSource};
+use author_clipboard_shared::transform::TransformKind;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::io::Read as _;
 use std::process::{Command as ProcessCommand, Stdio};
 
 /// CLI control tool for author-clipboard
@@ -60,16 +63,58 @@ enum Command {
     },
     /// Clear all unpinned clipboard items
     Clear,
+    /// Skip the next eligible clipboard capture exactly once.
+    IgnoreNextCopy,
     /// Export clipboard history to JSON
     Export {
         /// Output file path (default: stdout)
         #[arg(short, long)]
         output: Option<String>,
+        /// Export privacy/scope mode.
+        #[arg(long, value_enum, default_value_t = ExportModeArg::Redacted)]
+        mode: ExportModeArg,
+        /// Explicitly acknowledge that full export can contain secrets.
+        #[arg(long)]
+        confirm_sensitive: bool,
+    },
+    /// Preview or import a versioned Author Clipboard export.
+    Import {
+        /// Input JSON file.
+        input: String,
+        /// Validate and report counts without writing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm writing imported items to history.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Apply a pure text transformation.
+    Transform {
+        #[arg(value_enum)]
+        kind: TransformArg,
+        /// Input text (reads stdin when omitted).
+        input: Option<String>,
+        /// Language hint for fenced-code output.
+        #[arg(long)]
+        language: Option<String>,
+        /// Treat input as sensitive.
+        #[arg(long)]
+        sensitive: bool,
+        /// Confirm transformation of sensitive input.
+        #[arg(long)]
+        confirm_sensitive: bool,
     },
     /// Show current configuration
     Config,
     /// Probe compositor and clipboard protocol support
-    Doctor,
+    Doctor {
+        /// Emit machine-readable diagnostics.
+        #[arg(long)]
+        json: bool,
+        /// Apply only safe, application-owned directory fixes.
+        #[arg(long)]
+        fix: bool,
+    },
     /// Copy a history item by id
     Copy {
         /// Clipboard item id
@@ -100,7 +145,39 @@ enum Command {
         filter: String,
     },
     /// Print recommended Hyprland config for keybinds and window rules
-    HyprlandConfig,
+    HyprlandConfig {
+        /// Idempotently update the Author Clipboard managed block in this file.
+        #[arg(long, value_name = "PATH")]
+        write: Option<std::path::PathBuf>,
+    },
+    /// Manage collections (list, create, delete, rename, add/remove items)
+    Collection {
+        #[command(subcommand)]
+        action: CollectionAction,
+    },
+    /// Manage saved filters (list, create, delete)
+    Filter {
+        #[command(subcommand)]
+        action: FilterAction,
+    },
+    /// Render a snippet template and write the result to the clipboard.
+    ///
+    /// Accepts the snippet name or numeric id. By default, the rendered
+    /// text is copied to the clipboard AND printed to stdout. Use
+    /// `--stdout` to skip the clipboard write, or `--cursor-offset` to
+    /// also print the byte offset of the `${cursor}` marker.
+    ///
+    /// See `specs/features/026-snippet-templates/`.
+    ExpandSnippet {
+        /// Snippet name, or numeric id (e.g. `42`).
+        name_or_id: String,
+        /// Print to stdout only; do not touch the clipboard.
+        #[arg(long)]
+        stdout: bool,
+        /// Also print `text<TAB>offset` after the rendered text.
+        #[arg(long)]
+        cursor_offset: bool,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -141,6 +218,35 @@ enum ActionArg {
     QuickPaste,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ExportModeArg {
+    Redacted,
+    Full,
+    Snippets,
+    Settings,
+}
+impl From<ExportModeArg> for ExportMode {
+    fn from(value: ExportModeArg) -> Self {
+        match value {
+            ExportModeArg::Redacted => Self::Redacted,
+            ExportModeArg::Full => Self::FullWithConfirmation,
+            ExportModeArg::Snippets => Self::SnippetsOnly,
+            ExportModeArg::Settings => Self::SettingsOnly,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum TransformArg {
+    PlainText,
+    MarkdownLink,
+    FencedCode,
+    Quote,
+    JsonPretty,
+    JsonMinified,
+    Redacted,
+}
+
 impl From<ActionArg> for PickerAction {
     fn from(a: ActionArg) -> Self {
         match a {
@@ -148,6 +254,71 @@ impl From<ActionArg> for PickerAction {
             ActionArg::QuickPaste => PickerAction::QuickPaste,
         }
     }
+}
+
+/// Collection management subcommands
+#[derive(Subcommand)]
+enum CollectionAction {
+    /// List all collections
+    List,
+    /// Create a new collection
+    Create {
+        /// Name of the new collection
+        name: String,
+    },
+    /// Delete a collection by ID
+    Delete {
+        /// Collection ID
+        id: String,
+    },
+    /// Rename a collection
+    Rename {
+        /// Collection ID
+        id: String,
+        /// New name for the collection
+        new_name: String,
+    },
+    /// List items in a collection
+    Items {
+        /// Collection ID
+        id: String,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a clipboard item to a collection
+    Add {
+        /// Collection ID
+        collection_id: String,
+        /// Clipboard item ID
+        item_id: i64,
+    },
+    /// Remove a clipboard item from a collection
+    Remove {
+        /// Collection ID
+        collection_id: String,
+        /// Clipboard item ID
+        item_id: i64,
+    },
+}
+
+/// Saved filter management subcommands
+#[derive(Subcommand)]
+enum FilterAction {
+    /// List all saved filters
+    List,
+    /// Create or update a saved filter
+    Save {
+        /// Name of the filter
+        name: String,
+        /// Query string (e.g., "type:text pinned:true")
+        query: String,
+    },
+    /// Delete a saved filter by name
+    Delete {
+        /// Name of the filter to delete
+        name: String,
+    },
 }
 
 #[allow(
@@ -276,8 +447,8 @@ fn main() -> Result<()> {
                         println!("No clipboard items.");
                     } else {
                         for item in &items {
-                            let preview = if item.content.len() > 80 {
-                                format!("{}...", &item.content[..80])
+                            let preview = if item.content.chars().count() > 80 {
+                                format!("{}...", item.content.chars().take(80).collect::<String>())
                             } else {
                                 item.content.clone()
                             };
@@ -318,10 +489,25 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Export { output } => {
+        Command::IgnoreNextCopy => {
+            let response = IpcClient::new()
+                .send_command(&IpcCommand::IgnoreNextCopy)
+                .context("Daemon unavailable; ignore-next-copy was not armed")?;
+            anyhow::ensure!(response.ok, "Daemon rejected ignore-next-copy request");
+            println!("The next eligible clipboard capture will be ignored.");
+        }
+        Command::Export {
+            output,
+            mode,
+            confirm_sensitive,
+        } => {
             let config = Config::load();
             let db = Database::open(&config.db_path()).context("Failed to open database")?;
-            let json = db.export_items().context("Failed to export")?;
+            let items = db
+                .get_recent(i32::MAX as usize)
+                .context("Failed to load history")?;
+            let json = import_export::export_history(&items, mode.into(), confirm_sensitive)
+                .context("Failed to export")?;
             if let Some(path) = output {
                 std::fs::write(&path, &json)
                     .with_context(|| format!("Failed to write to {path}"))?;
@@ -329,6 +515,74 @@ fn main() -> Result<()> {
             } else {
                 println!("{json}");
             }
+        }
+        Command::Import {
+            input,
+            dry_run,
+            confirm,
+        } => {
+            let json = std::fs::read_to_string(&input)
+                .with_context(|| format!("Failed to read {input}"))?;
+            let preview =
+                import_export::preview_import(&json).context("Import validation failed")?;
+            println!(
+                "History: {}, sensitive: {}",
+                preview.history_count, preview.sensitive_count
+            );
+            for warning in &preview.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            if !dry_run {
+                anyhow::ensure!(
+                    confirm,
+                    "Import writes require --confirm (use --dry-run to preview)"
+                );
+                let items =
+                    import_export::validated_history(&json).context("Import validation failed")?;
+                let config = Config::load();
+                let db = Database::open(&config.db_path()).context("Failed to open database")?;
+                let legacy_json =
+                    serde_json::to_string(&items).context("Failed to prepare import")?;
+                let count = db.import_items(&legacy_json).map_err(anyhow::Error::msg)?;
+                println!("Imported {count} items.");
+            }
+        }
+        Command::Transform {
+            kind,
+            input,
+            language,
+            sensitive,
+            confirm_sensitive,
+        } => {
+            let input = match input {
+                Some(value) => value,
+                None => {
+                    let mut value = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut value)
+                        .context("Failed to read stdin")?;
+                    value
+                }
+            };
+            let kind = match kind {
+                TransformArg::PlainText => TransformKind::PlainText,
+                TransformArg::MarkdownLink => TransformKind::MarkdownLink,
+                TransformArg::FencedCode => TransformKind::FencedCode {
+                    language_hint: language,
+                },
+                TransformArg::Quote => TransformKind::Quote,
+                TransformArg::JsonPretty => TransformKind::JsonPretty,
+                TransformArg::JsonMinified => TransformKind::JsonMinified,
+                TransformArg::Redacted => TransformKind::Redacted,
+            };
+            let output = author_clipboard_shared::transform::apply(
+                &input,
+                &kind,
+                sensitive,
+                confirm_sensitive,
+            )
+            .context("Transform failed")?;
+            println!("{output}");
         }
         Command::Config => {
             let config = Config::load();
@@ -343,6 +597,13 @@ fn main() -> Result<()> {
             println!("mime_denylist: {:?}", config.mime_denylist);
             println!("content_denylist: {:?}", config.content_denylist);
             println!("content_pattern_mode: {:?}", config.content_pattern_mode);
+            println!("capture_rules: {}", config.capture_rules.len());
+            for (index, rule) in config.capture_rules.iter().enumerate() {
+                match author_clipboard_shared::rules::validate(rule) {
+                    Ok(()) => println!("  {}: {} ({:?})", index + 1, rule.name, rule.action),
+                    Err(error) => println!("  {}: INVALID {}: {error}", index + 1, rule.name),
+                }
+            }
             println!("picker.default_source: {}", config.picker.default_source);
             println!("picker.default_mode: {}", config.picker.default_mode);
             println!("picker.max_results: {}", config.picker.max_results);
@@ -363,8 +624,13 @@ fn main() -> Result<()> {
             println!("data_dir: {}", config.data_dir.display());
             println!("db_path: {}", config.db_path().display());
         }
-        Command::Doctor => run_doctor(),
+        Command::Doctor { json, fix } => run_doctor(json, fix)?,
         Command::Copy { id } => copy_item_by_id(id)?,
+        Command::ExpandSnippet {
+            name_or_id,
+            stdout,
+            cursor_offset,
+        } => run_expand_snippet(&name_or_id, stdout, cursor_offset)?,
         Command::Picker {
             menu,
             source,
@@ -382,7 +648,9 @@ fn main() -> Result<()> {
             action,
             filter.as_str(),
         )?,
-        Command::HyprlandConfig => print_hyprland_config(),
+        Command::HyprlandConfig { write } => run_hyprland_config(write.as_deref())?,
+        Command::Collection { action } => run_collection(action)?,
+        Command::Filter { action } => run_filter(action)?,
     }
     Ok(())
 }
@@ -480,10 +748,61 @@ fn preview_text(item: &author_clipboard_shared::ClipboardItem) -> String {
     }
 }
 
-fn run_doctor() {
+#[allow(clippy::too_many_lines)]
+fn run_doctor(json: bool, fix: bool) -> Result<()> {
+    let config = Config::load();
+    let mut fixes = Vec::new();
+    if fix && !config.data_dir.exists() {
+        std::fs::create_dir_all(&config.data_dir).with_context(|| {
+            format!(
+                "failed to create application data directory {}",
+                config.data_dir.display()
+            )
+        })?;
+        fixes.push(format!("created {}", config.data_dir.display()));
+    }
     let server = detect_display_server();
     let protocols = probe_wayland_protocols();
+    let daemon = IpcClient::new().send_command(&IpcCommand::Ping).is_ok();
+    let database = Database::open(&config.db_path()).is_ok();
+    let checks = serde_json::json!({
+        "daemon": daemon,
+        "config_loaded": true,
+        "data_dir": config.data_dir.is_dir(),
+        "database": database,
+        "wayland": protocols.wayland,
+        "wlr_data_control": protocols.wlr_data_control,
+        "seat": protocols.seat,
+        "compositor": format!("{server:?}"),
+        "wl_copy": command_exists("wl-copy"),
+        "wtype": command_exists("wtype"),
+        "ydotool": command_exists("ydotool"),
+        "wofi": command_exists("wofi"),
+        "fuzzel": command_exists("fuzzel"),
+        "rofi": command_exists("rofi"),
+    });
+    let healthy = daemon && database && protocols.wayland && protocols.seat;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "healthy": healthy,
+                "checks": checks,
+                "fixes": fixes,
+                "probe_error": protocols.error,
+            }))?
+        );
+        return Ok(());
+    }
     println!("Display: {server:?}");
+    println!(
+        "Daemon: {}",
+        if daemon { "reachable" } else { "unavailable" }
+    );
+    println!(
+        "Database: {}",
+        if database { "readable" } else { "unavailable" }
+    );
     println!(
         "Wayland: {}",
         if protocols.wayland {
@@ -519,6 +838,138 @@ fn run_doctor() {
             "unsupported"
         }
     );
+    for tool in ["wl-copy", "wtype", "ydotool", "wofi", "fuzzel", "rofi"] {
+        println!(
+            "{tool}: {}",
+            if command_exists(tool) {
+                "available"
+            } else {
+                "missing (optional)"
+            }
+        );
+    }
+    for applied in fixes {
+        println!("Fixed: {applied}");
+    }
+    Ok(())
+}
+
+fn command_exists(name: &str) -> bool {
+    ProcessCommand::new("sh")
+        .args(["-c", "command -v -- \"$1\" >/dev/null 2>&1", "doctor", name])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[allow(clippy::single_match_else)]
+fn run_expand_snippet(name_or_id: &str, stdout_only: bool, show_cursor_offset: bool) -> Result<()> {
+    // Resolve name → id if the argument isn't numeric.
+    let id = if let Ok(n) = name_or_id.parse::<i64>() {
+        n
+    } else {
+        // List snippets, match by exact name.
+        let client = IpcClient::new();
+        let resp = client
+            .send_command(&IpcCommand::ListSnippets)
+            .context("Failed to list snippets")?;
+        let snippets = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("snippets"))
+            .and_then(|s| s.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut found: Option<i64> = None;
+        for s in &snippets {
+            let sname = s.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let sid = s.get("id").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            if sname == name_or_id {
+                found = Some(sid);
+                break;
+            }
+        }
+        match found {
+            Some(id) => id,
+            None => {
+                eprintln!("No snippet named '{name_or_id}'");
+                std::process::exit(3);
+            }
+        }
+    };
+
+    let client = IpcClient::new();
+    let resp = client
+        .send_command(&IpcCommand::RenderSnippet { id })
+        .context("Failed to render snippet")?;
+
+    if !resp.ok {
+        let code = resp.error.as_ref().map_or("UNKNOWN", |e| e.code.as_str());
+        let message = resp
+            .error
+            .as_ref()
+            .map_or("(no detail)", |e| e.message.as_str());
+        if code == "SNIPPET_NOT_FOUND" {
+            eprintln!("Snippet id={id} not found");
+        } else {
+            eprintln!("Error ({code}): {message}");
+        }
+        std::process::exit(4);
+    }
+
+    let data = resp
+        .data
+        .as_ref()
+        .context("RenderSnippet returned no data")?;
+    let content = data
+        .get("content")
+        .and_then(|v| v.as_str())
+        .context("RenderSnippet response missing 'content'")?
+        .to_owned();
+    let cursor = data
+        .get("cursor_offset")
+        .and_then(serde_json::Value::as_u64);
+
+    if show_cursor_offset {
+        // Machine-friendly: text<TAB>offset. Useful for piping into
+        // smart-paste tooling that consumes the offset separately.
+        match cursor {
+            Some(off) => println!("{content}\t{off}"),
+            None => println!("{content}\t"),
+        }
+    } else {
+        println!("{content}");
+    }
+
+    if !stdout_only {
+        // Copy to clipboard via the existing IPC Copy command using a
+        // synthetic data path: write to the system clipboard directly
+        // with wl-copy. This avoids needing a new IPC command for
+        // "set clipboard to arbitrary text".
+        let wlcopy = ProcessCommand::new("wl-copy")
+            .arg("--type")
+            .arg("text/plain")
+            .stdin(Stdio::piped())
+            .spawn();
+        match wlcopy {
+            Ok(mut child) => {
+                if let Some(stdin) = child.stdin.as_mut() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(content.as_bytes());
+                }
+                let status = child.wait().context("wl-copy failed")?;
+                if !status.success() {
+                    eprintln!(
+                        "wl-copy exited with status {status}; rendered text printed but not copied"
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("wl-copy not available ({e}); rendered text printed but not copied");
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::single_match_else)]
@@ -554,6 +1005,277 @@ fn copy_item_by_id(id: i64) -> Result<()> {
             let result = clipboard::set_clipboard_item(&item, &config.data_dir)
                 .with_context(|| format!("Failed to copy item {id}"))?;
             println!("Copied item {id} as {}", result.mime_type);
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::single_match_else)]
+fn run_collection(action: CollectionAction) -> Result<()> {
+    let client = IpcClient::new();
+
+    match action {
+        CollectionAction::List => {
+            match client.send_command(&IpcCommand::ListCollections) {
+                Ok(resp) => {
+                    if let Some(data) = resp.data {
+                        let collections = data.get("collections").and_then(|v| v.as_array());
+                        if let Some(collections) = collections {
+                            if collections.is_empty() {
+                                println!("No collections.");
+                            } else {
+                                for col in collections {
+                                    let name =
+                                        col.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                                    let id = col.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                                    let created = col
+                                        .get("created_at")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("?");
+                                    println!("{id}  {name}  (created: {created})");
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to direct DB access
+                    eprintln!("Daemon not running, using direct DB access");
+                    let config = Config::load();
+                    let db =
+                        Database::open(&config.db_path()).context("Failed to open database")?;
+                    let collections = db
+                        .list_collections()
+                        .context("Failed to list collections")?;
+                    if collections.is_empty() {
+                        println!("No collections.");
+                    } else {
+                        for col in collections {
+                            println!("{}  {}  (created: {})", col.id, col.name, col.created_at);
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        CollectionAction::Create { name } => {
+            match client.send_command(&IpcCommand::CreateCollection { name: name.clone() }) {
+                Ok(resp) => {
+                    if let Some(data) = resp.data {
+                        let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                        println!("Created collection '{name}' with id: {id}");
+                    } else {
+                        println!("Created collection '{name}'");
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to direct DB access
+                    eprintln!("Daemon not running, using direct DB access");
+                    let config = Config::load();
+                    let db =
+                        Database::open(&config.db_path()).context("Failed to open database")?;
+                    let id = db
+                        .create_collection(&name)
+                        .context("Failed to create collection")?;
+                    println!("Created collection '{name}' with id: {id}");
+                    Ok(())
+                }
+            }
+        }
+        CollectionAction::Delete { id } => {
+            match client.send_command(&IpcCommand::DeleteCollection { id: id.clone() }) {
+                Ok(_) => {
+                    println!("Deleted collection: {id}");
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to direct DB access
+                    eprintln!("Daemon not running, using direct DB access");
+                    let config = Config::load();
+                    let db =
+                        Database::open(&config.db_path()).context("Failed to open database")?;
+                    db.delete_collection(&id)
+                        .context("Failed to delete collection")?;
+                    println!("Deleted collection: {id}");
+                    Ok(())
+                }
+            }
+        }
+        CollectionAction::Rename { id, new_name } => {
+            match client.send_command(&IpcCommand::RenameCollection {
+                id: id.clone(),
+                new_name: new_name.clone(),
+            }) {
+                Ok(_) => {
+                    println!("Renamed collection {id} to '{new_name}'");
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to direct DB access
+                    eprintln!("Daemon not running, using direct DB access");
+                    let config = Config::load();
+                    let db =
+                        Database::open(&config.db_path()).context("Failed to open database")?;
+                    db.rename_collection(&id, &new_name)
+                        .context("Failed to rename collection")?;
+                    println!("Renamed collection {id} to '{new_name}'");
+                    Ok(())
+                }
+            }
+        }
+        CollectionAction::Items { id, json } => {
+            match client.send_command(&IpcCommand::GetCollectionItems { id: id.clone() }) {
+                Ok(resp) => {
+                    if json {
+                        if let Some(data) = resp.data {
+                            let items = data.get("items");
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&items).unwrap_or_default()
+                            );
+                        }
+                    } else if let Some(data) = resp.data {
+                        let items = data.get("items").and_then(|v| v.as_array());
+                        if let Some(items) = items {
+                            if items.is_empty() {
+                                println!("Collection '{id}' is empty.");
+                            } else {
+                                for item in items {
+                                    let content =
+                                        item.get("content").and_then(|v| v.as_str()).unwrap_or("?");
+                                    let item_id = item
+                                        .get("id")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(0);
+                                    let content_type = item
+                                        .get("content_type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("text");
+                                    println!(
+                                        "[{item_id}] {content_type}: {}",
+                                        &content[..content.len().min(60)]
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to direct DB access
+                    eprintln!("Daemon not running, using direct DB access");
+                    let config = Config::load();
+                    let db =
+                        Database::open(&config.db_path()).context("Failed to open database")?;
+                    let items = db
+                        .get_collection_items(&id)
+                        .context("Failed to get collection items")?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&items).unwrap_or_default()
+                        );
+                    } else if items.is_empty() {
+                        println!("Collection '{id}' is empty.");
+                    } else {
+                        for item in items {
+                            let preview = if item.content.len() > 60 {
+                                format!("{}...", &item.content[..60])
+                            } else {
+                                item.content.clone()
+                            };
+                            println!("[{}] {}: {}", item.id, item.content_type.as_str(), preview);
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        CollectionAction::Add {
+            collection_id,
+            item_id,
+        } => {
+            match client.send_command(&IpcCommand::AddToCollection {
+                collection_id: collection_id.clone(),
+                item_id,
+            }) {
+                Ok(_) => {
+                    println!("Added item {item_id} to collection {collection_id}");
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to direct DB access
+                    eprintln!("Daemon not running, using direct DB access");
+                    let config = Config::load();
+                    let db =
+                        Database::open(&config.db_path()).context("Failed to open database")?;
+                    db.add_to_collection(&collection_id, item_id)
+                        .context("Failed to add to collection")?;
+                    println!("Added item {item_id} to collection {collection_id}");
+                    Ok(())
+                }
+            }
+        }
+        CollectionAction::Remove {
+            collection_id,
+            item_id,
+        } => {
+            match client.send_command(&IpcCommand::RemoveFromCollection {
+                collection_id: collection_id.clone(),
+                item_id,
+            }) {
+                Ok(_) => {
+                    println!("Removed item {item_id} from collection {collection_id}");
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to direct DB access
+                    eprintln!("Daemon not running, using direct DB access");
+                    let config = Config::load();
+                    let db =
+                        Database::open(&config.db_path()).context("Failed to open database")?;
+                    db.remove_from_collection(&collection_id, item_id)
+                        .context("Failed to remove from collection")?;
+                    println!("Removed item {item_id} from collection {collection_id}");
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::single_match_else)]
+fn run_filter(action: FilterAction) -> Result<()> {
+    let config = Config::load();
+    let db = Database::open(&config.db_path()).context("Failed to open database")?;
+
+    match action {
+        FilterAction::List => {
+            let filters = db
+                .list_saved_filters()
+                .context("Failed to list saved filters")?;
+            if filters.is_empty() {
+                println!("No saved filters.");
+            } else {
+                for f in filters {
+                    println!("{}  {}  (query: {})", f.id, f.name, f.query);
+                }
+            }
+            Ok(())
+        }
+        FilterAction::Save { name, query } => {
+            let id = db
+                .upsert_saved_filter(&name, &query)
+                .context("Failed to save filter")?;
+            println!("Saved filter '{name}' (id: {id}) with query: {query}");
+            Ok(())
+        }
+        FilterAction::Delete { name } => {
+            db.delete_saved_filter_by_name(&name)
+                .context("Failed to delete filter")?;
+            println!("Deleted filter: {name}");
             Ok(())
         }
     }
@@ -628,13 +1350,6 @@ fn detect_menu_backend() -> Option<MenuBackend> {
         .find(|backend| command_exists(backend.command_name()))
 }
 
-fn command_exists(name: &str) -> bool {
-    ProcessCommand::new("which")
-        .arg(name)
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
 fn run_menu_backend(backend: MenuBackend, prompt: &str, labels: &[String]) -> Result<String> {
     let mut command = ProcessCommand::new(backend.command_name());
     command.args(backend.args(prompt));
@@ -672,14 +1387,14 @@ fn hyprland_config_text() -> String {
         "# External menu picker (wofi/fuzzel/rofi)",
         "bind = SUPER, V, exec, author-clipboard-ctl picker --menu auto",
         "",
-        "# First-party Hyprland-native picker",
+        "# First-party Hyprland-native picker (layer-shell by default)",
         "bind = SUPER SHIFT, V, exec, author-clipboard-hypr-picker",
         "",
         "# Optional COSMIC applet toggle",
         "bind = SUPER ALT, V, exec, author-clipboard-ctl toggle",
         "",
-        "# Verify app class and choose rules (if not using layer-shell):",
-        "# hyprctl clients | grep -i author",
+        "# No window rules needed — the picker uses layer-shell overlay by default.",
+        "# To force XDG window mode for debugging: author-clipboard-hypr-picker --xdg-window",
         "",
         "# Make sure the daemon is running:",
         "# systemctl --user enable --now author-clipboard-daemon",
@@ -687,8 +1402,74 @@ fn hyprland_config_text() -> String {
     .join("\n")
 }
 
-fn print_hyprland_config() {
-    println!("{}", hyprland_config_text());
+const HYPR_BLOCK_START: &str = "# >>> author-clipboard managed block >>>";
+const HYPR_BLOCK_END: &str = "# <<< author-clipboard managed block <<<";
+
+fn hyprland_managed_block() -> String {
+    format!(
+        "{HYPR_BLOCK_START}\n{}\n{HYPR_BLOCK_END}",
+        hyprland_config_text()
+    )
+}
+
+fn merge_hyprland_config(existing: &str) -> Result<String> {
+    let block = hyprland_managed_block();
+    match (
+        existing.find(HYPR_BLOCK_START),
+        existing.find(HYPR_BLOCK_END),
+    ) {
+        (Some(start), Some(end)) if end >= start => {
+            let end = end + HYPR_BLOCK_END.len();
+            Ok(format!(
+                "{}{}{}",
+                &existing[..start],
+                block,
+                &existing[end..]
+            ))
+        }
+        (None, None) => {
+            let separator = if existing.is_empty() || existing.ends_with("\n\n") {
+                ""
+            } else if existing.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            Ok(format!("{existing}{separator}{block}\n"))
+        }
+        _ => anyhow::bail!("refusing to modify malformed Author Clipboard managed block"),
+    }
+}
+
+fn run_hyprland_config(write: Option<&std::path::Path>) -> Result<()> {
+    let Some(path) = write else {
+        println!("{}", hyprland_managed_block());
+        return Ok(());
+    };
+    let existing = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()))
+        }
+    };
+    let merged = merge_hyprland_config(&existing)?;
+    if merged == existing {
+        println!("Hyprland config already up to date: {}", path.display());
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            anyhow::bail!("parent directory does not exist: {}", parent.display());
+        }
+    }
+    std::fs::write(path, merged)
+        .with_context(|| format!("failed to write Hyprland config {}", path.display()))?;
+    println!(
+        "Updated Author Clipboard managed block in {}",
+        path.display()
+    );
+    Ok(())
 }
 
 impl MenuBackend {
@@ -779,7 +1560,7 @@ fn kill_applet() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::hyprland_config_text;
+    use super::{hyprland_config_text, merge_hyprland_config, HYPR_BLOCK_START};
 
     #[test]
     fn hyprland_config_includes_native_and_external_binds() {
@@ -787,5 +1568,20 @@ mod tests {
         assert!(output.contains("author-clipboard-ctl picker --menu auto"));
         assert!(output.contains("author-clipboard-hypr-picker"));
         assert!(output.contains("author-clipboard-ctl toggle"));
+    }
+
+    #[test]
+    fn hyprland_managed_block_is_idempotent_and_preserves_user_text() {
+        let original = "# user rule\nbind = SUPER, Q, killactive\n";
+        let once = merge_hyprland_config(original).unwrap();
+        let twice = merge_hyprland_config(&once).unwrap();
+        assert_eq!(once, twice);
+        assert!(once.starts_with(original));
+        assert_eq!(once.matches(HYPR_BLOCK_START).count(), 1);
+    }
+
+    #[test]
+    fn malformed_hyprland_managed_block_is_rejected() {
+        assert!(merge_hyprland_config(HYPR_BLOCK_START).is_err());
     }
 }

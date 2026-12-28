@@ -16,9 +16,13 @@ use crate::{ManagerConfig, PopupConfig};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PageId {
+    /// Runtime and privacy dashboard.
+    Home,
     /// Clipboard history page.
     #[default]
     Clipboard,
+    /// Named clipboard collections manager.
+    Collections,
     /// Emoji picker page.
     Emoji,
     /// Symbol picker page.
@@ -34,7 +38,9 @@ pub enum PageId {
 impl PageId {
     /// All known pages, in navigation order.
     pub const ALL: &'static [PageId] = &[
+        PageId::Home,
         PageId::Clipboard,
+        PageId::Collections,
         PageId::Emoji,
         PageId::Symbols,
         PageId::Kaomoji,
@@ -46,7 +52,9 @@ impl PageId {
 impl Display for PageId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
+            PageId::Home => "home",
             PageId::Clipboard => "clipboard",
+            PageId::Collections => "collections",
             PageId::Emoji => "emoji",
             PageId::Symbols => "symbols",
             PageId::Kaomoji => "kaomoji",
@@ -62,7 +70,9 @@ impl FromStr for PageId {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "home" => Ok(PageId::Home),
             "clipboard" => Ok(PageId::Clipboard),
+            "collections" => Ok(PageId::Collections),
             "emoji" => Ok(PageId::Emoji),
             "symbols" => Ok(PageId::Symbols),
             "kaomoji" => Ok(PageId::Kaomoji),
@@ -93,6 +103,9 @@ pub enum FocusTarget {
     Search,
     /// A modal dialog (shortcuts overlay, error) has focus.
     Modal,
+    /// A text input widget (e.g. editing a snippet name) has focus.
+    /// Esc should proceed (let the widget handle it), not close.
+    TextInput,
     /// No widget has focus (e.g. before the window is mapped).
     None,
 }
@@ -113,8 +126,8 @@ pub struct AppState {
     pub sort: SortOrder,
     /// Live search query string.
     pub search_query: String,
-    /// Selected row index in the current page's item list.
-    pub selected_index: Option<usize>,
+    /// Authoritative database ID of the selected clipboard item.
+    pub selected_id: Option<i64>,
     /// Current focus target.
     pub focus: FocusTarget,
     /// Popup-specific configuration (source, filter, action, …).
@@ -143,7 +156,7 @@ impl Default for AppState {
             filter: crate::PickerFilter::All,
             sort: SortOrder::NewestFirst,
             search_query: String::new(),
-            selected_index: None,
+            selected_id: None,
             focus: FocusTarget::default(),
             config: PopupConfig::default(),
             manager_config: ManagerConfig::default(),
@@ -166,6 +179,51 @@ pub enum SortOrder {
     OldestFirst,
     /// Most frequently used first. (Not yet implemented.)
     MostUsed,
+}
+
+/// Typed commands that may target the current selected clipboard item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedItemCommand {
+    /// Copy using the native representation.
+    Copy,
+    /// Copy and type into the previously focused window.
+    QuickPaste,
+    /// Copy the plain-text representation.
+    CopyPlainText,
+    /// Transform and copy the content.
+    Transform,
+    /// Toggle pinning.
+    Pin,
+    /// Toggle starring.
+    Star,
+    /// Delete the item.
+    Delete,
+    /// Reveal protected content.
+    Reveal,
+    /// Open the collection chooser.
+    AddToCollection,
+    /// Create a snippet from the item.
+    CreateSnippet,
+}
+
+/// Whether a contextual command can be dispatched for the current selection.
+pub fn selected_command_available(state: &AppState, command: SelectedItemCommand) -> bool {
+    let Some(item) = state.selected_item() else {
+        return false;
+    };
+    let protected = item.sensitive || item.encrypted;
+    match command {
+        SelectedItemCommand::Reveal => protected,
+        SelectedItemCommand::CreateSnippet => !protected,
+        SelectedItemCommand::Copy
+        | SelectedItemCommand::QuickPaste
+        | SelectedItemCommand::CopyPlainText
+        | SelectedItemCommand::Transform
+        | SelectedItemCommand::Pin
+        | SelectedItemCommand::Star
+        | SelectedItemCommand::Delete
+        | SelectedItemCommand::AddToCollection => true,
+    }
 }
 
 impl SortOrder {
@@ -220,12 +278,11 @@ pub enum Action {
     Focus(FocusTarget),
     /// Select a row by its database id.
     ///
-    /// The reducer maps this to a `selected_index` via a lookup placeholder;
-    /// the runtime fills in the real lookup in PR 3B.
-    Select(Option<u32>),
+    /// The ID is validated against the current visible snapshot.
+    Select(Option<i64>),
     /// Move selection by `d` rows (negative = up, positive = down).
     MoveBy(i32),
-    /// Jump to an absolute row index.
+    /// Select the item currently at an absolute visible position.
     MoveTo(usize),
     /// Move by one "page" worth of rows.
     MovePage(i32),
@@ -234,14 +291,26 @@ pub enum Action {
     /// `GSettings` has loaded new `ManagerConfig`.
     ManagerConfigLoaded(ManagerConfig),
     // ── PR 3B variants ──────────────────────────────────────────────
+    // ── PR 4 keyboard variants ──────────────────────────────────
+    /// Alternate activation (Ctrl+Enter) — quick-paste or copy
+    /// depending on mode.
+    AltActivate,
     /// Request a copy of the item at the given index in `items`.
     CopyRequested,
     /// Request a quick-paste of the item at the given index.
     QuickPasteRequested,
     /// Toggle the pinned flag on an item by its database id.
     TogglePin(i64),
+    /// Toggle pinning for the authoritative selected ID.
+    ToggleSelectedPin,
     /// Toggle the starred flag on an item by its database id.
     ToggleStar(i64),
+    /// Toggle starring for the authoritative selected ID.
+    ToggleSelectedStar,
+    /// Toggle the pinned-only quick-access view.
+    TogglePinnedFilter,
+    /// Toggle the starred-only quick-access view.
+    ToggleStarredFilter,
     /// Delete an item by its database id.
     Delete(i64),
     /// User activated the "reveal redacted" action.
@@ -266,6 +335,20 @@ pub enum Action {
     WindowResized(i32, i32),
     /// User navigated to a page via Ctrl+Tab.
     WindowPageChanged(PageId),
+    // ── PR 4/5 unified action variants ──────────────────────────────
+    /// Delete the currently selected item (like `Delete` but from
+    /// the selected_id, not an explicit ID).
+    DeleteSelected,
+    /// Request copy as plain text for the selected item.
+    CopyPlainTextRequested,
+    /// Request a content-aware transformation.
+    TransformRequested,
+    /// Open the collection chooser for the selected item.
+    AddToCollectionRequested,
+    /// Create a snippet from the selected item.
+    CreateSnippetRequested,
+    /// Quick-select the nth visible item (Ctrl+1..9).
+    QuickPickItem(usize),
 }
 
 /// Side-effects emitted by [`reduce`].
@@ -307,6 +390,59 @@ pub enum Effect {
     Quit,
     /// Hide redacted content.
     HideRedacted,
+    // ── PR 4/5 unified effect variants ──────────────────────────────
+    /// Copy the selected item as plain text.
+    CopyPlainText(i64),
+    /// Transform and copy the selected item.
+    TransformContent(i64),
+    /// Open the collection chooser dialog.
+    ShowCollectionChooser(i64),
+    /// Create a snippet from the selected item.
+    CreateSnippet(i64),
+}
+
+impl AppState {
+    /// Select an item by database ID. Unknown IDs clear selection.
+    pub fn select_by_id(&mut self, id: Option<i64>) {
+        self.selected_id = id.filter(|wanted| self.items.iter().any(|item| item.id == *wanted));
+    }
+
+    /// Return the selected item from the current authoritative snapshot.
+    pub fn selected_item(&self) -> Option<&ClipboardItem> {
+        let id = self.selected_id?;
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    /// Move selection by a signed row delta, clamped to the snapshot.
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.items.is_empty() {
+            self.select_by_id(None);
+            return;
+        }
+        let current = self
+            .selected_id
+            .and_then(|id| self.items.iter().position(|item| item.id == id))
+            .unwrap_or(0);
+        let last = self.items.len() - 1;
+        let next = if delta.is_negative() {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            current
+                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
+                .min(last)
+        };
+        self.select_by_id(Some(self.items[next].id));
+    }
+
+    fn replace_items_preserving_selection(&mut self, items: Vec<ClipboardItem>) {
+        let selected = self.selected_id;
+        self.items = items;
+        self.selected_id = match (selected, self.items.first()) {
+            (Some(id), _) if self.items.iter().any(|item| item.id == id) => Some(id),
+            (Some(_), _) | (None, None) => None,
+            (None, Some(item)) => Some(item.id),
+        };
+    }
 }
 
 /// Pure state reducer. Deterministic — no I/O, no async, no `GLib`.
@@ -320,7 +456,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         Action::QueryChanged(s) => {
             if s.is_empty() {
                 state.search_query = String::new();
-                state.selected_index = None;
+                state.select_by_id(None);
                 vec![Effect::RefreshItems]
             } else {
                 state.search_query = s;
@@ -330,19 +466,19 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
 
         Action::QueryCleared => {
             state.search_query = String::new();
-            state.selected_index = None;
+            state.select_by_id(None);
             vec![Effect::RefreshItems]
         }
 
         Action::FilterChanged(f) => {
             state.filter = f;
-            state.selected_index = None;
+            state.select_by_id(None);
             vec![Effect::RefreshItems, Effect::PersistGSettings]
         }
 
         Action::PageChanged(p) => {
             state.active_page = p;
-            state.selected_index = None;
+            state.select_by_id(None);
             vec![Effect::PersistGSettings]
         }
 
@@ -367,51 +503,30 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             vec![]
         }
 
-        Action::Select(Some(_)) => {
-            // Placeholder: PR 3B fills in the real id→index lookup.
-            // For the foundation, any non-None id maps to index 0.
-            state.selected_index = Some(0);
+        Action::Select(Some(id)) => {
+            state.select_by_id(Some(id));
             vec![]
         }
 
         Action::Select(None) => {
-            state.selected_index = None;
+            state.select_by_id(None);
             vec![]
         }
 
         Action::MoveBy(d) => {
-            let Some(i) = state.selected_index else {
-                // Empty selection — no-op, no panic.
-                return vec![];
-            };
-            let i_i32 = i32::try_from(i).unwrap_or(i32::MAX);
-            let new_i = i_i32.saturating_add(d);
-            if new_i < 0 {
-                state.selected_index = Some(0);
-            } else {
-                state.selected_index = Some(usize::try_from(new_i).unwrap_or(usize::MAX));
-            }
+            state.move_selection(d);
             vec![]
         }
 
         Action::MoveTo(i) => {
-            state.selected_index = Some(i);
+            state.select_by_id(state.items.get(i).map(|item| item.id));
             vec![]
         }
 
         Action::MovePage(d) => {
             // One page = 10 rows.
             const PAGE_SIZE: i32 = 10;
-            let Some(i) = state.selected_index else {
-                return vec![];
-            };
-            let i_i32 = i32::try_from(i).unwrap_or(i32::MAX);
-            let new_i = i_i32.saturating_add(d * PAGE_SIZE);
-            if new_i < 0 {
-                state.selected_index = Some(0);
-            } else {
-                state.selected_index = Some(usize::try_from(new_i).unwrap_or(usize::MAX));
-            }
+            state.move_selection(d.saturating_mul(PAGE_SIZE));
             vec![]
         }
 
@@ -426,18 +541,33 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         }
 
         // ── PR 3B arms ──────────────────────────────────────────────
-        Action::CopyRequested => {
-            let Some(idx) = state.selected_index else {
+        Action::AltActivate => {
+            // Alternate activation: quick-paste if mode is copy, copy if mode is quick-paste.
+            let Some(item) = state.selected_item() else {
                 return vec![];
             };
-            if idx >= state.items.len() {
-                return vec![];
-            }
-            let id = state.items[idx].id;
-            let mime = if state.items[idx].mime_type == "text/plain" {
+            let id = item.id;
+            let mime = if item.mime_type == "text/plain" {
                 None
             } else {
-                Some(state.items[idx].mime_type.clone())
+                Some(item.mime_type.clone())
+            };
+            let mode = match state.config.action {
+                crate::PickerAction::Copy => CopyMode::QuickPaste,
+                crate::PickerAction::QuickPaste => CopyMode::Copy,
+            };
+            vec![Effect::CopyItem { id, mode, mime }]
+        }
+
+        Action::CopyRequested => {
+            let Some(item) = state.selected_item() else {
+                return vec![];
+            };
+            let id = item.id;
+            let mime = if item.mime_type == "text/plain" {
+                None
+            } else {
+                Some(item.mime_type.clone())
             };
             vec![Effect::CopyItem {
                 id,
@@ -447,17 +577,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         }
 
         Action::QuickPasteRequested => {
-            let Some(idx) = state.selected_index else {
+            let Some(item) = state.selected_item() else {
                 return vec![];
             };
-            if idx >= state.items.len() {
-                return vec![];
-            }
-            let id = state.items[idx].id;
-            let mime = if state.items[idx].mime_type == "text/plain" {
+            let id = item.id;
+            let mime = if item.mime_type == "text/plain" {
                 None
             } else {
-                Some(state.items[idx].mime_type.clone())
+                Some(item.mime_type.clone())
             };
             vec![Effect::QuickPasteItem { id, mime }]
         }
@@ -477,6 +604,10 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
         }
 
+        Action::ToggleSelectedPin => state
+            .selected_id
+            .map_or_else(Vec::new, |id| reduce(state, Action::TogglePin(id))),
+
         Action::ToggleStar(id) => {
             let item = state.items.iter_mut().find(|item| item.id == id);
             match item {
@@ -492,11 +623,41 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
         }
 
+        Action::ToggleSelectedStar => state
+            .selected_id
+            .map_or_else(Vec::new, |id| reduce(state, Action::ToggleStar(id))),
+
+        Action::TogglePinnedFilter => {
+            state.filter = if state.filter == crate::PickerFilter::Pinned {
+                crate::PickerFilter::All
+            } else {
+                crate::PickerFilter::Pinned
+            };
+            state.select_by_id(None);
+            vec![Effect::RefreshItems, Effect::PersistGSettings]
+        }
+
+        Action::ToggleStarredFilter => {
+            state.filter = if state.filter == crate::PickerFilter::Starred {
+                crate::PickerFilter::All
+            } else {
+                crate::PickerFilter::Starred
+            };
+            state.select_by_id(None);
+            vec![Effect::RefreshItems, Effect::PersistGSettings]
+        }
+
         Action::Delete(id) => {
             let pos = state.items.iter().position(|item| item.id == id);
             match pos {
                 Some(idx) => {
                     state.items.remove(idx);
+                    let next = state
+                        .items
+                        .get(idx)
+                        .or_else(|| idx.checked_sub(1).and_then(|i| state.items.get(i)))
+                        .map(|item| item.id);
+                    state.select_by_id(next);
                     vec![Effect::DeleteItem(id)]
                 }
                 None => vec![],
@@ -533,7 +694,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         }
 
         Action::ItemsLoaded(items) => {
-            state.items = items;
+            state.replace_items_preserving_selection(items);
             vec![]
         }
 
@@ -564,6 +725,50 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             state.active_page = p;
             vec![]
         }
+
+        // ── PR 4/5 unified action arms ──────────────────────────────
+
+        Action::DeleteSelected => state
+            .selected_id
+            .map_or_else(Vec::new, |id| reduce(state, Action::Delete(id))),
+
+        Action::CopyPlainTextRequested => {
+            let Some(item) = state.selected_item() else {
+                return vec![];
+            };
+            let id = item.id;
+            vec![Effect::CopyPlainText(id)]
+        }
+
+        Action::TransformRequested => {
+            let Some(item) = state.selected_item() else {
+                return vec![];
+            };
+            let id = item.id;
+            vec![Effect::TransformContent(id)]
+        }
+
+        Action::AddToCollectionRequested => {
+            let Some(item) = state.selected_item() else {
+                return vec![];
+            };
+            let id = item.id;
+            vec![Effect::ShowCollectionChooser(id)]
+        }
+
+        Action::CreateSnippetRequested => {
+            let Some(item) = state.selected_item() else {
+                return vec![];
+            };
+            let id = item.id;
+            vec![Effect::CreateSnippet(id)]
+        }
+
+        Action::QuickPickItem(n) => {
+            let idx = n;
+            state.select_by_id(state.items.get(idx).map(|item| item.id));
+            vec![]
+        }
     }
 }
 
@@ -588,24 +793,24 @@ mod tests {
     #[test]
     fn query_changed_empty_clears_selection() {
         let mut state = fresh_state();
-        state.selected_index = Some(5);
+        state.selected_id = Some(5);
         reduce(&mut state, Action::QueryChanged(String::new()));
-        assert_eq!(state.selected_index, None);
+        assert_eq!(state.selected_id, None);
     }
 
     #[test]
     fn query_changed_empty_is_equivalent_to_query_cleared() {
         let mut s1 = fresh_state();
         let mut s2 = fresh_state();
-        s1.selected_index = Some(3);
-        s2.selected_index = Some(3);
+        s1.selected_id = Some(3);
+        s2.selected_id = Some(3);
 
         reduce(&mut s1, Action::QueryChanged(String::new()));
         reduce(&mut s2, Action::QueryCleared);
 
-        // Both should clear search_query and selected_index.
+        // Both should clear search_query and selected_id.
         assert_eq!(s1.search_query, s2.search_query);
-        assert_eq!(s1.selected_index, s2.selected_index);
+        assert_eq!(s1.selected_id, s2.selected_id);
     }
 
     // ── FilterChanged ───────────────────────────────────────────────
@@ -625,9 +830,9 @@ mod tests {
     #[test]
     fn filter_changed_clears_selection() {
         let mut state = fresh_state();
-        state.selected_index = Some(7);
+        state.selected_id = Some(7);
         reduce(&mut state, Action::FilterChanged(crate::PickerFilter::All));
-        assert_eq!(state.selected_index, None);
+        assert_eq!(state.selected_id, None);
     }
 
     // ── PageChanged ─────────────────────────────────────────────────
@@ -647,7 +852,7 @@ mod tests {
         let mut state = fresh_state();
         state.active_page = PageId::Settings;
         let effects = reduce(&mut state, Action::CyclePage(1));
-        assert_eq!(state.active_page, PageId::Clipboard);
+        assert_eq!(state.active_page, PageId::Home);
         assert!(effects.contains(&Effect::PersistGSettings));
     }
 
@@ -656,7 +861,7 @@ mod tests {
         let mut state = fresh_state();
         state.active_page = PageId::Clipboard;
         let effects = reduce(&mut state, Action::CyclePage(-1));
-        assert_eq!(state.active_page, PageId::Settings);
+        assert_eq!(state.active_page, PageId::Home);
         assert!(effects.contains(&Effect::PersistGSettings));
     }
 
@@ -683,19 +888,30 @@ mod tests {
     // ── Select ──────────────────────────────────────────────────────
 
     #[test]
-    fn select_some_sets_index() {
+    fn select_known_id_sets_id_and_derived_index() {
         let mut state = fresh_state();
+        state.items = vec![make_item(7), make_item(8)];
         let effects = reduce(&mut state, Action::Select(Some(7)));
-        assert_eq!(state.selected_index, Some(0)); // placeholder mapping
+        assert_eq!(state.selected_id, Some(7));
+        assert_eq!(state.selected_item().map(|item| item.id), Some(7));
         assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn select_unknown_id_never_targets_first_row() {
+        let mut state = fresh_state();
+        state.items = vec![make_item(7)];
+        reduce(&mut state, Action::Select(Some(999)));
+        assert_eq!(state.selected_id, None);
+        assert_eq!(state.selected_id, None);
     }
 
     #[test]
     fn select_none_clears_index() {
         let mut state = fresh_state();
-        state.selected_index = Some(4);
+        state.selected_id = Some(7);
         let effects = reduce(&mut state, Action::Select(None));
-        assert_eq!(state.selected_index, None);
+        assert_eq!(state.selected_id, None);
         assert!(effects.is_empty());
     }
 
@@ -704,17 +920,19 @@ mod tests {
     #[test]
     fn move_by_on_empty_selection_is_noop() {
         let mut state = fresh_state();
-        state.selected_index = None;
+        state.selected_id = None;
         let effects = reduce(&mut state, Action::MoveBy(3));
-        assert_eq!(state.selected_index, None);
+        assert_eq!(state.selected_id, None);
         assert!(effects.is_empty());
     }
 
     #[test]
     fn move_to_sets_index() {
         let mut state = fresh_state();
+        state.items = (0..6).map(make_item).collect();
         let effects = reduce(&mut state, Action::MoveTo(5));
-        assert_eq!(state.selected_index, Some(5));
+        assert_eq!(state.selected_id, Some(5));
+        assert_eq!(state.selected_id, Some(5));
         assert!(effects.is_empty());
     }
 
@@ -724,6 +942,7 @@ mod tests {
     fn config_loaded_replaces_state_config() {
         let mut state = fresh_state();
         let new_config = PopupConfig {
+            layer_shell: true,
             source: crate::PickerSource::Snippets,
             filter: crate::PickerFilter::Text,
             query: Some("hello".into()),
@@ -760,7 +979,7 @@ mod tests {
     fn copy_requested_emits_copy_item_effect() {
         let mut state = fresh_state();
         state.items = vec![make_item(42), make_item(99)];
-        state.selected_index = Some(0);
+        state.select_by_id(Some(42));
         let effects = reduce(&mut state, Action::CopyRequested);
         assert_eq!(effects.len(), 1);
         assert_eq!(
@@ -777,7 +996,7 @@ mod tests {
     fn quick_paste_requested_emits_quick_paste_item_effect() {
         let mut state = fresh_state();
         state.items = vec![make_item(7)];
-        state.selected_index = Some(0);
+        state.select_by_id(Some(7));
         let effects = reduce(&mut state, Action::QuickPasteRequested);
         assert_eq!(effects.len(), 1);
         assert_eq!(effects[0], Effect::QuickPasteItem { id: 7, mime: None });
@@ -786,8 +1005,49 @@ mod tests {
     #[test]
     fn copy_requested_with_no_items_is_noop() {
         let mut state = fresh_state();
-        state.selected_index = Some(0);
+        state.selected_id = Some(1);
         let effects = reduce(&mut state, Action::CopyRequested);
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn alt_activate_emits_quick_paste_in_copy_mode() {
+        let mut state = fresh_state();
+        state.items = vec![make_item(7)];
+        state.select_by_id(Some(7));
+        state.config.action = crate::PickerAction::Copy;
+        let effects = reduce(&mut state, Action::AltActivate);
+        assert_eq!(
+            effects[0],
+            Effect::CopyItem {
+                id: 7,
+                mode: CopyMode::QuickPaste,
+                mime: None,
+            }
+        );
+    }
+
+    #[test]
+    fn alt_activate_emits_copy_in_quick_paste_mode() {
+        let mut state = fresh_state();
+        state.items = vec![make_item(7)];
+        state.select_by_id(Some(7));
+        state.config.action = crate::PickerAction::QuickPaste;
+        let effects = reduce(&mut state, Action::AltActivate);
+        assert_eq!(
+            effects[0],
+            Effect::CopyItem {
+                id: 7,
+                mode: CopyMode::Copy,
+                mime: None,
+            }
+        );
+    }
+
+    #[test]
+    fn alt_activate_with_no_selection_is_noop() {
+        let mut state = fresh_state();
+        let effects = reduce(&mut state, Action::AltActivate);
         assert!(effects.is_empty());
     }
 
@@ -811,6 +1071,29 @@ mod tests {
         let effects = reduce(&mut state, Action::TogglePin(5));
         assert_eq!(effects, vec![Effect::PinItem(5)]);
         assert!(state.items[0].pinned);
+    }
+
+    #[test]
+    fn selected_shortcuts_use_authoritative_id_and_filters_toggle_off() {
+        let mut state = fresh_state();
+        state.items = vec![make_item(5), make_item(9)];
+        state.select_by_id(Some(9));
+        assert_eq!(
+            reduce(&mut state, Action::ToggleSelectedPin),
+            vec![Effect::PinItem(9)]
+        );
+        assert_eq!(
+            reduce(&mut state, Action::ToggleSelectedStar),
+            vec![Effect::StarItem(9)]
+        );
+        reduce(&mut state, Action::TogglePinnedFilter);
+        assert_eq!(state.filter, crate::PickerFilter::Pinned);
+        reduce(&mut state, Action::TogglePinnedFilter);
+        assert_eq!(state.filter, crate::PickerFilter::All);
+        reduce(&mut state, Action::ToggleStarredFilter);
+        assert_eq!(state.filter, crate::PickerFilter::Starred);
+        reduce(&mut state, Action::ToggleStarredFilter);
+        assert_eq!(state.filter, crate::PickerFilter::All);
     }
 
     #[test]
@@ -838,7 +1121,7 @@ mod tests {
     fn delete_item_removes_from_items_and_emits_delete_item() {
         let mut state = fresh_state();
         state.items = vec![make_item(1), make_item(2), make_item(3)];
-        state.selected_index = Some(1);
+        state.selected_id = Some(2);
         let effects = reduce(&mut state, Action::Delete(2));
         assert_eq!(effects, vec![Effect::DeleteItem(2)]);
         assert_eq!(state.items.len(), 2);
@@ -1037,9 +1320,72 @@ mod tests {
     fn move_by_works_when_items_are_loaded() {
         let mut state = fresh_state();
         state.items = vec![make_item(1), make_item(2), make_item(3)];
-        state.selected_index = Some(1);
+        state.selected_id = Some(2);
         let effects = reduce(&mut state, Action::MoveBy(1));
-        assert_eq!(state.selected_index, Some(2));
+        assert_eq!(state.selected_id, Some(3));
         assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn refresh_preserves_selected_id_across_reordering() {
+        let mut state = fresh_state();
+        state.items = vec![make_item(1), make_item(2)];
+        state.selected_id = Some(2);
+        reduce(
+            &mut state,
+            Action::ItemsLoaded(vec![make_item(2), make_item(1)]),
+        );
+        assert_eq!(state.selected_id, Some(2));
+        assert_eq!(state.selected_item().map(|item| item.id), Some(2));
+    }
+
+    #[test]
+    fn refresh_clears_selected_id_when_filtered_out() {
+        let mut state = fresh_state();
+        state.items = vec![make_item(1), make_item(2)];
+        state.selected_id = Some(2);
+        reduce(&mut state, Action::ItemsLoaded(vec![make_item(1)]));
+        assert_eq!(state.selected_id, None);
+    }
+
+    #[test]
+    fn initial_refresh_selects_first_visible_item() {
+        let mut state = fresh_state();
+        reduce(
+            &mut state,
+            Action::ItemsLoaded(vec![make_item(9), make_item(10)]),
+        );
+        assert_eq!(state.selected_id, Some(9));
+    }
+
+    #[test]
+    fn deleting_last_selected_item_selects_previous() {
+        let mut state = fresh_state();
+        state.items = vec![make_item(1), make_item(2)];
+        state.selected_id = Some(2);
+        reduce(&mut state, Action::Delete(2));
+        assert_eq!(state.selected_id, Some(1));
+    }
+
+    #[test]
+    fn selected_command_availability_is_id_authoritative() {
+        let mut state = fresh_state();
+        assert!(!selected_command_available(
+            &state,
+            SelectedItemCommand::Copy
+        ));
+        let mut protected = make_item(4);
+        protected.sensitive = true;
+        state.items = vec![protected];
+        state.selected_id = Some(4);
+        assert!(selected_command_available(
+            &state,
+            SelectedItemCommand::Reveal
+        ));
+        assert!(!selected_command_available(
+            &state,
+            SelectedItemCommand::CreateSnippet
+        ));
+        assert!(selected_command_available(&state, SelectedItemCommand::Pin));
     }
 }

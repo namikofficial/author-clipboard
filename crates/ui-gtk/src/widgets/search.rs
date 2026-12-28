@@ -1,5 +1,10 @@
 //! Search entry with `/` focus, Esc clear, and 150ms debounced
 //! change emission.
+//!
+//! Visual styling (padding, height, focus ring) lives in
+//! `data/style.css` under the `.search-entry` class. The minimum
+//! height is set via the CSS `min-height: 36px` so this widget
+//! does not need a Rust-side size request.
 
 use gtk4::prelude::*;
 use gtk4::{glib, EventControllerKey, PropagationPhase, SearchEntry, Widget};
@@ -31,7 +36,11 @@ impl SearchEntry2 {
         inner.set_hexpand(true);
         inner.set_halign(gtk4::Align::Fill);
         inner.add_css_class("search-entry");
-        inner.set_size_request(200, -1);
+        // The .search-entry CSS rule sets `min-height: 36px`. We
+        // don't need a Rust size request anymore — letting GTK
+        // honour the CSS keeps the field looking identical in
+        // popup and manager mode.
+        inner.set_size_request(-1, -1);
 
         let debounce_source: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
         let pending_query: Rc<RefCell<String>> = Rc::new(RefCell::new(initial.to_string()));
@@ -65,7 +74,9 @@ impl SearchEntry2 {
             debounce_source_for_change.set(Some(source_id));
         });
 
-        // Esc while the search has focus: clear and emit immediately.
+        // Esc while the search has focus: clear text and stop propagation.
+        // When text is already empty, PROCEED so the window controller can
+        // handle blur-search (transfer focus to the list).
         let entry_for_esc = inner.clone();
         let debounce_source_for_esc = debounce_source.clone();
         let on_query_for_esc = on_query.clone();
@@ -81,8 +92,10 @@ impl SearchEntry2 {
                         id.remove();
                     }
                     on_query_for_esc(String::new());
+                    return glib::Propagation::Stop;
                 }
-                return glib::Propagation::Stop;
+                // Text is empty — let the window controller handle blur.
+                return glib::Propagation::Proceed;
             }
             glib::Propagation::Proceed
         });

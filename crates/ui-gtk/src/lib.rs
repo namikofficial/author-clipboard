@@ -8,8 +8,10 @@
 //! Bug fixes baked in:
 //!
 //! * US-001 — Esc always closes the popup, even when the search
-//!   input has focus. The Esc controller runs in `Capture` phase so
-//!   it wins over the widget's built-in handler.
+//!   input has focus. The global Esc controller runs in `Bubble`
+//!   phase and is notified before widget defaults. Text inputs
+//!   are handled via `FocusTarget::TextInput` resolution so that
+//!   in-field Esc clears/leaves the field first.
 //! * US-002 — Popup opens with the **list** focused, not the search
 //!   input. `/` focuses the search; `Esc` clears it.
 //! * US-003 — The manager window is a real `AdwApplicationWindow`
@@ -22,6 +24,7 @@ pub mod app;
 pub mod controller;
 pub mod model;
 pub mod pages;
+pub mod service;
 pub mod settings;
 pub mod theme;
 pub mod widgets;
@@ -30,6 +33,8 @@ pub mod window;
 /// Configuration passed to [`run_popup`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopupConfig {
+    /// Use layer-shell overlay mode instead of a normal resizable window.
+    pub layer_shell: bool,
     /// Initial source for the picker.
     pub source: PickerSource,
     /// Initial filter chip.
@@ -47,6 +52,7 @@ pub struct PopupConfig {
 impl Default for PopupConfig {
     fn default() -> Self {
         Self {
+            layer_shell: true,
             source: PickerSource::History,
             filter: PickerFilter::All,
             query: None,
@@ -58,10 +64,38 @@ impl Default for PopupConfig {
 }
 
 /// Configuration passed to [`run_manager`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ManagerConfig {
-    /// Optional deep-link to a specific page.
-    pub initial_page: Option<PickerSource>,
+    /// Optional deep-link to a specific page by `PageId` name.
+    /// Supports all page IDs: clipboard, home, collections, emoji,
+    /// symbols, kaomoji, snippets, settings.
+    pub initial_page: Option<crate::app::PageId>,
+    /// Initial source for the clipboard/history page.
+    pub clipboard_source: PickerSource,
+    /// Initial filter chip for the clipboard/history page.
+    pub clipboard_filter: PickerFilter,
+    /// Pre-fill search query for the clipboard/history page.
+    pub clipboard_query: Option<String>,
+    /// Action on Enter for the clipboard/history page.
+    pub clipboard_action: PickerAction,
+    /// Maximum items to load on the clipboard/history page.
+    pub clipboard_count: usize,
+    /// Include sensitive items on the clipboard/history page.
+    pub clipboard_include_sensitive: bool,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            initial_page: None,
+            clipboard_source: PickerSource::History,
+            clipboard_filter: PickerFilter::All,
+            clipboard_query: None,
+            clipboard_action: PickerAction::Copy,
+            clipboard_count: 50,
+            clipboard_include_sensitive: false,
+        }
+    }
 }
 
 /// Run the GTK4 layer-shell popup. Blocks until the popup closes.
