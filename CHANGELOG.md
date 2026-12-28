@@ -26,6 +26,14 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - **arch:** fix PKGBUILD source format and .SRCINFO
 - **arch:** fix PKGBUILD deps and re-enable CI
 - **audit:** lint cleanup and branch audit
+- **ci:** fix formatting, clippy lints, and changelog workflow
+- **ci:** trust arch workspace before archive
+- **ci:** trust arch workspace for subprocesses
+- **ci:** trust arch builder workspace
+- **ci:** preserve git metadata in arch jobs
+- **ci:** run arch metadata checks as builder
+- **ci:** make packaging jobs portable
+- **ci:** trigger release on push to main (not tag-based)
 - **ci:** fix SRCDEST permissions for builder user
 - **ci:** fix BUILDDIR permissions for builder user
 - **ci:** add gtk4-layer-shell build deps to Arch CI
@@ -37,6 +45,7 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - **clippy:** use is_ok_and instead of map + unwrap_or in tool_exists
 - **mcp-server:** adjust params borrowing and clean up imports
 - **metainfo:** drop unreleased 0.4.0/0.5.0 entries and correct 0.3.1 date
+- **release:** restore packaging validation
 - **security:** re-derive sensitive flag on import
 - **security:** run sensitive detection in new_html and new_files
 - **shared:** prefix unused error variables with underscore in db.rs
@@ -49,8 +58,9 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### 📚 Documentation
 
-- **changelog:** update changelog
+- **changelog:** update changelog [skip ci]
 - **changelog:** add Unreleased dev section and curated highlights
+- **changelog:** update changelog
 - **changelog:** update changelog
 - **hyprland:** add demo section with reproducible shell transcript and layout
 - **mcp:** update task plan with completed MCP server tasks
@@ -59,6 +69,7 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - **plan:** mark Phase 19 (Hyprland-native UX & wlroots polish) complete
 - **plan:** mark phase 18 distribution packaging as complete
 - **readme:** add branch status banner and clarify dev vs main
+- **release:** record green packaging checks
 - **security:** clarify branch status and supported versions
 - **specs:** add hardening & polish pass feature brief (022)
 - **specs:** add feature 021 brief and requirements for hyprland polish
@@ -90,22 +101,19 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - **ci:** disable arch-pkg and deb jobs temporarily
 - **ctl:** collapse match arms and tidy JSON formatting
 - **mcp-server:** apply rustfmt formatting and silence unused variables
-- **merge:** merge origin/main into dev (changelog CI workflow)
 - **packaging:** add menu picker optdepends for wofi, fuzzel, and rofi
 - **shared:** wrap EncryptionManager in backticks for consistency
+- merge dev into main
+- Merge pull request #5 from namikofficial/dev
 - Merge pull request #4 from namikofficial/dev
 - Merge pull request #2 from namikofficial/dev
-- Merge branch 'feat/023-popup-bugs' into dev
 
 ### 🚀 Features
 
-- **command-center:** add shared privacy-gated transforms, strict snippet variables, safe versioned import/export, capture rules, and ignore-next-copy
-- **collections:** add native GTK collection creation, rename, deletion, membership inspection, and item assignment workflows
-- **expressions:** add searchable categorized emoji, symbol, and kaomoji pickers with persistent recent usage
-- **rich-content:** complete safe HTML fallback, image resolution, file metadata, and MIME-preserving restore behavior
-- **mcp:** enforce redacted-by-default resources and explicit sensitive/destructive confirmations
 - **applet:** enhance header with daemon indicator, item count, and tooltips
 - **applet:** route clipboard operations through IPC daemon with fallback
+- **ci:** auto-release on push to main with version bump
+- **ci:** build and upload Arch .pkg.tar.zst in release workflow
 - **ci:** add automatic changelog update workflow on push to main
 - **ci:** add automatic changelog update workflow on push to main
 - **ctl:** add --json and --pretty flags to status command
@@ -246,4 +254,5 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - add image handling and incognito mode support
 - add changelog generation and release tasks to justfile
 - add clipboard daemon and applet with Wayland support
+
 
