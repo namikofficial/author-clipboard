@@ -24,19 +24,43 @@ jobs:
         run: cargo install git-cliff
 
       - name: Generate changelog
+        id: changelog
         run: |
-          git cliff --latest --strip header > CHANGELOG.md.new
-          
+          git cliff > CHANGELOG.md.new
+
           # Check if changelog changed
           if [ -f CHANGELOG.md ] && diff -q CHANGELOG.md CHANGELOG.md.new > /dev/null 2>&1; then
             echo "Changelog unchanged, skipping commit"
             rm CHANGELOG.md.new
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "Changelog updated, creating commit"
             mv CHANGELOG.md.new CHANGELOG.md
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add CHANGELOG.md
-            git commit -m "docs(changelog): update changelog [skip ci]" || true
-            git push
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Commit changelog as verified commit
+        if: steps.changelog.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # main requires verified signatures; commits created through the
+          # GitHub API are signed by GitHub.
+          jq -n \
+            --arg repository "${{ github.repository }}" \
+            --arg head "$(git rev-parse HEAD)" \
+            --arg contents "$(base64 -w0 CHANGELOG.md)" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } } }",
+              variables: {
+                input: {
+                  branch: { repositoryNameWithOwner: $repository, branchName: "main" },
+                  message: { headline: "docs(changelog): update changelog [skip ci]" },
+                  fileChanges: {
+                    additions: [{ path: "CHANGELOG.md", contents: $contents }]
+                  },
+                  expectedHeadOid: $head
+                }
+              }
+            }' | gh api graphql --input -

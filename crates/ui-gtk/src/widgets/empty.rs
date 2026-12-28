@@ -120,7 +120,8 @@ impl EmptyState {
     pub fn set_error(&self, error: &str) {
         self.status_page.set_title("Service error");
         self.status_page.set_description(Some(error));
-        self.status_page.set_icon_name(Some("dialog-error-symbolic"));
+        self.status_page
+            .set_icon_name(Some("dialog-error-symbolic"));
         for v in [
             "empty-state-no-items",
             "empty-state-no-results",

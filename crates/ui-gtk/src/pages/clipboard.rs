@@ -20,9 +20,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use author_clipboard_shared::ipc::{CopyMode, IpcCommand};
-use author_clipboard_shared::picker::{
-    PickerAction, PickerEntry, PickerFilter, PickerSource,
-};
+use author_clipboard_shared::picker::{PickerAction, PickerEntry, PickerFilter, PickerSource};
 
 use crate::service::{ClipboardService, HistoryRequest};
 use crate::widgets::empty::{EmptyState, EmptyVariant};
@@ -88,7 +86,7 @@ type ItemRowTable = Rc<RefCell<Vec<ItemRow>>>;
 ///   .popup-section-filter   — filter chip bar
 ///   .popup-section-list     — scrollable list / empty state
 /// ```
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub fn build(
     props: &ClipboardPageProps,
     app_state: &Rc<RefCell<crate::app::AppState>>,
@@ -443,7 +441,6 @@ impl PageState {
         }
     }
 }
-
 
 /// Rebuild the list with the given entries. Reuses existing
 /// `ItemRow` widgets where possible to minimize churn.

@@ -197,14 +197,12 @@ fn build_manager_window(app: &adw::Application, config: &ManagerConfig) -> anyho
             PageId::Snippets => {
                 crate::pages::snippets::build(&shared_config, service.clone()).upcast()
             }
-            PageId::Settings => {
-                crate::pages::settings::build(
-                    shared_config_cell.clone(),
-                    service.clone(),
-                    toast_fn.clone(),
-                )
-                .upcast()
-            }
+            PageId::Settings => crate::pages::settings::build(
+                shared_config_cell.clone(),
+                service.clone(),
+                toast_fn.clone(),
+            )
+            .upcast(),
         };
 
         let page_widget = if matches!(page_id, PageId::Clipboard | PageId::Settings) {
@@ -391,74 +389,98 @@ fn build_manager_window(app: &adw::Application, config: &ManagerConfig) -> anyho
                 Effect::CopyItem { id, mode, mime } => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.copy(crate::service::CopyRequest { id, mode, mime }).await;
+                        let _ = srv
+                            .copy(crate::service::CopyRequest { id, mode, mime })
+                            .await;
                     });
                 }
                 Effect::QuickPasteItem { id, mime } => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.copy(crate::service::CopyRequest {
-                            id,
-                            mode: author_clipboard_shared::ipc::CopyMode::QuickPaste,
-                            mime,
-                        }).await;
+                        let _ = srv
+                            .copy(crate::service::CopyRequest {
+                                id,
+                                mode: author_clipboard_shared::ipc::CopyMode::QuickPaste,
+                                mime,
+                            })
+                            .await;
                     });
                 }
                 Effect::CopyPlainText(id) => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.copy(crate::service::CopyRequest {
-                            id,
-                            mode: author_clipboard_shared::ipc::CopyMode::CopyPlainText,
-                            mime: None,
-                        }).await;
+                        let _ = srv
+                            .copy(crate::service::CopyRequest {
+                                id,
+                                mode: author_clipboard_shared::ipc::CopyMode::CopyPlainText,
+                                mime: None,
+                            })
+                            .await;
                     });
                 }
                 Effect::PinItem(id) => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::Pin { id }).await;
+                        let _ = srv
+                            .update_item(author_clipboard_shared::ipc::IpcCommand::Pin { id })
+                            .await;
                     });
                 }
                 Effect::UnpinItem(id) => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::Unpin { id }).await;
+                        let _ = srv
+                            .update_item(author_clipboard_shared::ipc::IpcCommand::Unpin { id })
+                            .await;
                     });
                 }
                 Effect::StarItem(id) => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::ToggleStar { id }).await;
+                        let _ = srv
+                            .update_item(author_clipboard_shared::ipc::IpcCommand::ToggleStar {
+                                id,
+                            })
+                            .await;
                     });
                 }
                 Effect::UnstarItem(id) => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::ToggleStar { id }).await;
+                        let _ = srv
+                            .update_item(author_clipboard_shared::ipc::IpcCommand::ToggleStar {
+                                id,
+                            })
+                            .await;
                     });
                 }
                 Effect::DeleteItem(id) => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::Delete { id }).await;
+                        let _ = srv
+                            .update_item(author_clipboard_shared::ipc::IpcCommand::Delete { id })
+                            .await;
                     });
                 }
                 Effect::ClearUnpinned => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.update_item(author_clipboard_shared::ipc::IpcCommand::ClearUnpinned).await;
+                        let _ = srv
+                            .update_item(author_clipboard_shared::ipc::IpcCommand::ClearUnpinned)
+                            .await;
                     });
                 }
-                Effect::RefreshItems => {
-                    // Handled by the page's fetch cycle.
-                }
-                Effect::RefreshSnippets => {}
-                Effect::TransformContent(_)
+                Effect::RefreshItems
+                | Effect::RefreshSnippets
+                | Effect::TransformContent(_)
                 | Effect::CreateSnippet(_)
                 | Effect::ShowCollectionChooser(_)
-                | Effect::HideRedacted => {}
-                Effect::PersistGSettings | Effect::PersistConfig | Effect::Quit => {}
+                | Effect::HideRedacted
+                | Effect::PersistGSettings
+                | Effect::PersistConfig
+                | Effect::Quit => {
+                    // Handled by the page's fetch cycle or state-only.
+                }
             }
         }
         glib::ControlFlow::Continue

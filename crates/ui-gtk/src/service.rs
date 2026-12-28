@@ -4,7 +4,7 @@
 //! A dedicated worker thread owns the [`IpcClient`] transport, manages
 //! reconnection, and drives all socket I/O synchronously. Responses
 //! arrive back through oneshot channels and are dispatched on the
-//! GLib main context.
+//! `GLib` main context.
 //!
 //! Search/history requests carry a monotonic *generation* number. The
 //! worker drops older queued searches for the same data source when a
@@ -262,7 +262,9 @@ impl ClipboardService for ServiceHandle {
             .map_err(|_| ServiceError::WorkerStopped)??;
 
         if !response.ok {
-            let detail = response.error.unwrap_or(IpcResponse::err("UNKNOWN", "").error.unwrap());
+            let detail = response
+                .error
+                .unwrap_or(IpcResponse::err("UNKNOWN", "").error.unwrap());
             return match detail.code.as_str() {
                 "DB_ERROR" => Err(ServiceError::Database(detail.message)),
                 "INVALID_REQUEST" | "VALIDATION_ERROR" => {
@@ -333,7 +335,8 @@ fn worker_loop(rx: mpsc::Receiver<WorkerRequest>) {
     // Tracks the latest generation seen per source key. When a new
     // request arrives with a newer generation, the old queued response
     // for that source is discarded.
-    let mut latest_gen: std::collections::HashMap<SourceKey, u64> = std::collections::HashMap::new();
+    let mut latest_gen: std::collections::HashMap<SourceKey, u64> =
+        std::collections::HashMap::new();
 
     for request in rx {
         match request {

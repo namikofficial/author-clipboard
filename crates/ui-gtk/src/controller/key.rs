@@ -17,7 +17,7 @@
 //!
 //! Key routing:
 //! ┌─────────────────────────────────────────────────────────────────┐
-//! │ 1. Widget-level (bubble) — SearchEntry2 clears Esc, text input  │
+//! │ 1. Widget-level (bubble) — `SearchEntry2` clears Esc, text input  │
 //! │ 2. Page-level (bubble) — removed; all page keys now at window   │
 //! │ 3. Window-level (bubble) — this controller                     │
 //! └─────────────────────────────────────────────────────────────────┘
@@ -69,11 +69,7 @@ pub fn map_window_key(key: Key, mods: ModifierType) -> Option<Action> {
         (Key::_8, true, false, false) => Some(Action::QuickPickItem(7)),
         (Key::_9, true, false, false) => Some(Action::QuickPickItem(8)),
         // Delete / Ctrl+D — delete selected item
-        (Key::Delete | Key::KP_Delete, _, _, _)
-            if !ctrl && !alt =>
-        {
-            Some(Action::DeleteSelected)
-        }
+        (Key::Delete | Key::KP_Delete, _, _, _) if !ctrl && !alt => Some(Action::DeleteSelected),
         (Key::d, true, false, false) => Some(Action::DeleteSelected),
         _ => None,
     }
@@ -162,17 +158,33 @@ pub fn install(
         // ── Page-level keys (forwarded if callback provided) ──────
         else if ctrl_or_page_key(mods) {
             if let Some(ref page_cb) = on_page_key {
-                let result = page_cb(key.clone(), mods);
+                let result = page_cb(key, mods);
                 if result == Propagation::Stop {
                     return Propagation::Stop;
                 }
             }
             // Fall through to window key mapping.
-            handle_window_action(key, mods, &st, &tx, &search, &list, &close_window)
+            handle_window_action(
+                key,
+                mods,
+                &st,
+                &tx,
+                search.as_ref(),
+                list.as_ref(),
+                close_window.as_deref(),
+            )
         }
         // ── Org shortcuts (/, Ctrl+Tab, Ctrl+P, etc.) ───────────
         else if map_window_key(key, mods).is_some() {
-            handle_window_action(key, mods, &st, &tx, &search, &list, &close_window)
+            handle_window_action(
+                key,
+                mods,
+                &st,
+                &tx,
+                search.as_ref(),
+                list.as_ref(),
+                close_window.as_deref(),
+            )
         } else {
             Propagation::Proceed
         }
@@ -184,9 +196,8 @@ pub fn install(
 
 /// Check if the modifier combination indicates a page-level key.
 fn ctrl_or_page_key(mods: ModifierType) -> bool {
-    let ctrl = mods.contains(ModifierType::CONTROL_MASK);
-    let shift = mods.contains(ModifierType::SHIFT_MASK);
-    ctrl && (shift || !shift) // all Ctrl-based keys potentially page-level
+    // All Ctrl-based keys are potentially page-level.
+    mods.contains(ModifierType::CONTROL_MASK)
 }
 
 /// Handle a window-level action: focus search, reduce state, send effects.
@@ -195,9 +206,9 @@ fn handle_window_action(
     mods: ModifierType,
     st: &Rc<RefCell<AppState>>,
     tx: &std::sync::mpsc::Sender<crate::Effect>,
-    search: &Option<gtk4::SearchEntry>,
-    _list: &Option<gtk4::ListBox>,
-    _close_window: &Option<Box<dyn Fn() + 'static>>,
+    search: Option<&gtk4::SearchEntry>,
+    _list: Option<&gtk4::ListBox>,
+    _close_window: Option<&(dyn Fn() + 'static)>,
 ) -> Propagation {
     if let Some(action) = map_window_key(key, mods) {
         // `/` focuses the search entry — handle before moving action.
@@ -205,7 +216,7 @@ fn handle_window_action(
             let mut s = st.borrow_mut();
             s.focus = FocusTarget::Search;
             drop(s);
-            if let Some(ref entry) = search {
+            if let Some(entry) = search {
                 entry.grab_focus();
             }
             return Propagation::Stop;
@@ -361,18 +372,12 @@ mod tests {
     #[test]
     fn map_window_key_modified_enter_returns_none() {
         // Shift+Enter should not trigger AltActivate.
-        assert_eq!(
-            map_window_key(Key::Return, ModifierType::SHIFT_MASK),
-            None
-        );
+        assert_eq!(map_window_key(Key::Return, ModifierType::SHIFT_MASK), None);
     }
 
     #[test]
     fn map_window_key_alt_combos_return_none() {
         // Alt combos are reserved (not mapped yet).
-        assert_eq!(
-            map_window_key(Key::p, ModifierType::ALT_MASK),
-            None
-        );
+        assert_eq!(map_window_key(Key::p, ModifierType::ALT_MASK), None);
     }
 }

@@ -337,7 +337,7 @@ pub enum Action {
     WindowPageChanged(PageId),
     // ── PR 4/5 unified action variants ──────────────────────────────
     /// Delete the currently selected item (like `Delete` but from
-    /// the selected_id, not an explicit ID).
+    /// the `selected_id`, not an explicit ID).
     DeleteSelected,
     /// Request copy as plain text for the selected item.
     CopyPlainTextRequested,
@@ -727,7 +727,6 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         }
 
         // ── PR 4/5 unified action arms ──────────────────────────────
-
         Action::DeleteSelected => state
             .selected_id
             .map_or_else(Vec::new, |id| reduce(state, Action::Delete(id))),

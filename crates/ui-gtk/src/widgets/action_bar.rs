@@ -56,7 +56,12 @@ pub struct ActionRail {
 
 /// Build a compact, keyboard-labelled command rail without state tracking.
 pub fn build(on_action: impl Fn(RailAction) + 'static) -> gtk4::Box {
-    build_with_state_inner(std::rc::Rc::new(std::cell::RefCell::new(AppState::default())), on_action, false).widget
+    build_with_state_inner(
+        std::rc::Rc::new(std::cell::RefCell::new(AppState::default())),
+        on_action,
+        false,
+    )
+    .widget
 }
 
 /// Build a rail whose controls track the authoritative selected item.
@@ -71,6 +76,7 @@ pub fn build_with_state(
     build_with_state_inner(state, on_action, true)
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn build_with_state_inner(
     state: std::rc::Rc<std::cell::RefCell<AppState>>,
     on_action: impl Fn(RailAction) + 'static,
@@ -126,5 +132,8 @@ fn build_with_state_inner(
         std::rc::Rc::new(|| {})
     };
     refresh();
-    ActionRail { widget: rail, refresh }
+    ActionRail {
+        widget: rail,
+        refresh,
+    }
 }

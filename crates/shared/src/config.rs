@@ -327,7 +327,10 @@ impl Config {
     /// Returns the temporary path for atomic writes.
     fn config_tmp_path() -> PathBuf {
         let mut p = Self::config_path();
-        let tmp = format!("{}.tmp", p.file_name().unwrap_or_default().to_string_lossy());
+        let tmp = format!(
+            "{}.tmp",
+            p.file_name().unwrap_or_default().to_string_lossy()
+        );
         p.set_file_name(tmp);
         p
     }
@@ -500,11 +503,13 @@ impl Config {
     ///
     /// Validation is performed before any field is written. Returns an error
     /// describing the first invalid value.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_patch(&mut self, patch: &ConfigPatch) -> Result<bool, String> {
         let mut changed = false;
         match patch {
             ConfigPatch::Incognito(v) => {
-                self.set_incognito(*v).map_err(|e| format!("incognito: {e}"))?;
+                self.set_incognito(*v)
+                    .map_err(|e| format!("incognito: {e}"))?;
                 changed = true;
             }
             ConfigPatch::MaxItems(v) => {
@@ -587,11 +592,15 @@ impl Config {
                 }
             }
             ConfigPatch::CaptureRules(rules) => {
-                let valid: Vec<_> = rules.iter().filter(|r| crate::rules::validate(r).is_ok()).cloned().collect();
+                let valid: Vec<_> = rules
+                    .iter()
+                    .filter(|r| crate::rules::validate(r).is_ok())
+                    .cloned()
+                    .collect();
                 if valid.len() != rules.len() {
                     return Err("one or more capture rules are invalid".into());
                 }
-                if &valid != &self.capture_rules {
+                if valid != self.capture_rules {
                     self.capture_rules = valid;
                     changed = true;
                 }

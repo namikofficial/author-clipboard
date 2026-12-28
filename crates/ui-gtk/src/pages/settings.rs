@@ -22,9 +22,8 @@ use std::rc::Rc;
 use author_clipboard_shared::config::{Config, ConfigPatch};
 use author_clipboard_shared::ipc::IpcCommand;
 
-/// Toast callback – invoked on the GLib main context with a message.
+/// Toast callback – invoked on the `GLib` main context with a message.
 pub type ToastFn = Rc<dyn Fn(&str) + 'static>;
-
 
 /// Shared config handle.
 type SharedConfig = Rc<RefCell<Config>>;
@@ -34,7 +33,7 @@ type SharedConfig = Rc<RefCell<Config>>;
 /// `config` is the shared mutable configuration. Every row reads
 /// the current value at build time and writes back through
 /// `ConfigPatch`. The `toast` callback is called on save failure.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub fn build(
     config: SharedConfig,
     service: std::sync::Arc<dyn crate::service::ClipboardService>,
@@ -74,17 +73,14 @@ pub fn build(
             let svc = svc.clone();
             let btn = btn.clone();
             glib::MainContext::default().spawn_local(async move {
-                match svc.command(IpcCommand::Ping).await {
-                    Ok(_) => {
-                        btn.set_label("● Running");
-                        btn.remove_css_class("warning");
-                        btn.add_css_class("success");
-                    }
-                    Err(_) => {
-                        btn.set_label("○ Not running");
-                        btn.remove_css_class("success");
-                        btn.add_css_class("warning");
-                    }
+                if svc.command(IpcCommand::Ping).await.is_ok() {
+                    btn.set_label("● Running");
+                    btn.remove_css_class("warning");
+                    btn.add_css_class("success");
+                } else {
+                    btn.set_label("○ Not running");
+                    btn.remove_css_class("success");
+                    btn.add_css_class("warning");
                 }
             });
         };
@@ -169,7 +165,7 @@ pub fn build(
                 &cfg,
                 &ConfigPatch::ClearOnLock(state),
                 &row,
-                &subtitle,
+                subtitle,
                 &*toast,
                 &srv,
             );
@@ -208,7 +204,7 @@ pub fn build(
                 &cfg,
                 &ConfigPatch::EncryptSensitive(state),
                 &row,
-                &subtitle,
+                subtitle,
                 &*toast,
                 &srv,
             );

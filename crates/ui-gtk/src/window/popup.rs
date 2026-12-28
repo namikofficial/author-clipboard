@@ -142,74 +142,72 @@ fn build_popup(app: &adw::Application, config: &PopupConfig) -> anyhow::Result<(
     let service_for_rail = service.clone();
     let window_for_rail = window.clone();
     let tx_for_rail = tx.clone();
-    let action_rail = crate::widgets::action_bar::build_with_state(
-        state.clone(),
-        move |action| {
-            use crate::app::Action;
-            use crate::widgets::action_bar::RailAction;
+    let action_rail = crate::widgets::action_bar::build_with_state(state.clone(), move |action| {
+        use crate::app::Action;
+        use crate::widgets::action_bar::RailAction;
 
-            // Special cases that need window/service context on the main thread.
-            if action == RailAction::Reveal {
-                let s = state_for_rail.borrow();
-                let Some(item) = s.selected_item().cloned() else { return };
-                if !item.sensitive && !item.encrypted { return; }
-                // Update state to show redacted.
-                let effects = crate::app::reduce(
-                    &mut state_for_rail.borrow_mut(),
-                    Action::RevealRedacted,
-                );
-                drop(s);
-                for eff in effects {
-                    let _ = tx_for_rail.send(eff);
-                }
-                // Show reveal dialog with 5-second auto-close.
-                let dialog = gtk4::MessageDialog::builder()
-                    .transient_for(&window_for_rail)
-                    .modal(true)
-                    .text("Protected clipboard item")
-                    .secondary_text(&item.content)
-                    .build();
-                dialog.add_button("Hide now", gtk4::ResponseType::Close);
-                dialog.connect_response(|dialog, _| dialog.close());
-                let dialog_for_timeout = dialog.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
-                    dialog_for_timeout.close();
-                });
-                dialog.present();
+        // Special cases that need window/service context on the main thread.
+        if action == RailAction::Reveal {
+            let s = state_for_rail.borrow();
+            let Some(item) = s.selected_item().cloned() else {
                 return;
-            }
-
-            if action == RailAction::AddToCollection {
-                let s = state_for_rail.borrow();
-                let Some(id) = s.selected_id else { return };
-                drop(s);
-                crate::pages::clipboard::show_collection_chooser_for_window(
-                    &window_for_rail, id, service_for_rail.clone(),
-                );
-                return;
-            }
-
-            // Route the rest through the reducer.
-            let app_action = match action {
-                RailAction::Copy => Action::CopyRequested,
-                RailAction::QuickPaste => Action::QuickPasteRequested,
-                RailAction::PlainText => Action::CopyPlainTextRequested,
-                RailAction::Transform => Action::TransformRequested,
-                RailAction::CreateSnippet => Action::CreateSnippetRequested,
-                RailAction::Pin => Action::ToggleSelectedPin,
-                RailAction::Star => Action::ToggleSelectedStar,
-                RailAction::Delete => Action::DeleteSelected,
-                RailAction::AddToCollection | RailAction::Reveal => unreachable!(),
             };
-            let effects = crate::app::reduce(
-                &mut state_for_rail.borrow_mut(),
-                app_action,
-            );
+            if !item.sensitive && !item.encrypted {
+                return;
+            }
+            // Update state to show redacted.
+            let effects =
+                crate::app::reduce(&mut state_for_rail.borrow_mut(), Action::RevealRedacted);
+            drop(s);
             for eff in effects {
                 let _ = tx_for_rail.send(eff);
             }
-        },
-    );
+            // Show reveal dialog with 5-second auto-close.
+            let dialog = gtk4::MessageDialog::builder()
+                .transient_for(&window_for_rail)
+                .modal(true)
+                .text("Protected clipboard item")
+                .secondary_text(&item.content)
+                .build();
+            dialog.add_button("Hide now", gtk4::ResponseType::Close);
+            dialog.connect_response(|dialog, _| dialog.close());
+            let dialog_for_timeout = dialog.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+                dialog_for_timeout.close();
+            });
+            dialog.present();
+            return;
+        }
+
+        if action == RailAction::AddToCollection {
+            let s = state_for_rail.borrow();
+            let Some(id) = s.selected_id else { return };
+            drop(s);
+            crate::pages::clipboard::show_collection_chooser_for_window(
+                &window_for_rail,
+                id,
+                service_for_rail.clone(),
+            );
+            return;
+        }
+
+        // Route the rest through the reducer.
+        let app_action = match action {
+            RailAction::Copy => Action::CopyRequested,
+            RailAction::QuickPaste => Action::QuickPasteRequested,
+            RailAction::PlainText => Action::CopyPlainTextRequested,
+            RailAction::Transform => Action::TransformRequested,
+            RailAction::CreateSnippet => Action::CreateSnippetRequested,
+            RailAction::Pin => Action::ToggleSelectedPin,
+            RailAction::Star => Action::ToggleSelectedStar,
+            RailAction::Delete => Action::DeleteSelected,
+            RailAction::AddToCollection | RailAction::Reveal => unreachable!(),
+        };
+        let effects = crate::app::reduce(&mut state_for_rail.borrow_mut(), app_action);
+        for eff in effects {
+            let _ = tx_for_rail.send(eff);
+        }
+    });
     let rail_refresh = action_rail.refresh;
     content.append(&action_rail.widget);
     // Wire rail reactivity to ListBox selection changes (replaces old polling).
@@ -276,38 +274,44 @@ fn build_popup(app: &adw::Application, config: &PopupConfig) -> anyhow::Result<(
                 crate::Effect::CopyItem { id, mode, mime } => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.copy(crate::service::CopyRequest { id, mode, mime }).await;
+                        let _ = srv
+                            .copy(crate::service::CopyRequest { id, mode, mime })
+                            .await;
                     });
                 }
                 crate::Effect::QuickPasteItem { id, mime } => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.copy(crate::service::CopyRequest {
-                            id,
-                            mode: author_clipboard_shared::ipc::CopyMode::QuickPaste,
-                            mime,
-                        }).await;
+                        let _ = srv
+                            .copy(crate::service::CopyRequest {
+                                id,
+                                mode: author_clipboard_shared::ipc::CopyMode::QuickPaste,
+                                mime,
+                            })
+                            .await;
                     });
                 }
                 crate::Effect::CopyPlainText(id) => {
                     let srv = service_for_effects.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        let _ = srv.copy(crate::service::CopyRequest {
-                            id,
-                            mode: author_clipboard_shared::ipc::CopyMode::CopyPlainText,
-                            mime: None,
-                        }).await;
+                        let _ = srv
+                            .copy(crate::service::CopyRequest {
+                                id,
+                                mode: author_clipboard_shared::ipc::CopyMode::CopyPlainText,
+                                mime: None,
+                            })
+                            .await;
                     });
                 }
                 // These effects are acknowledged but handled directly by the
                 // action rail (Reveal, AddToCollection) or need page-level
                 // dialogs not yet wired into the popup effect loop:
+                // State-only effects — no service call needed in the popup.
                 crate::Effect::TransformContent(_)
                 | crate::Effect::CreateSnippet(_)
                 | crate::Effect::ShowCollectionChooser(_)
-                | crate::Effect::HideRedacted => {}
-                // State-only effects — no service call needed in the popup.
-                crate::Effect::RefreshItems
+                | crate::Effect::HideRedacted
+                | crate::Effect::RefreshItems
                 | crate::Effect::RefreshSnippets
                 | crate::Effect::PersistGSettings
                 | crate::Effect::PersistConfig
