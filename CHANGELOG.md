@@ -26,6 +26,7 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 - **arch:** fix PKGBUILD source format and .SRCINFO
 - **arch:** fix PKGBUILD deps and re-enable CI
 - **audit:** lint cleanup and branch audit
+- **ci:** allow Rust 1.101 clippy::assert_is_empty in test targets
 - **ci:** fix formatting, clippy lints, and changelog workflow
 - **ci:** trust arch workspace before archive
 - **ci:** trust arch workspace for subprocesses
@@ -59,6 +60,7 @@ and this project adheres to [Conventional Commits](https://www.conventionalcommi
 
 ### 📚 Documentation
 
+- **changelog:** update changelog [skip ci]
 - **changelog:** update changelog [skip ci]
 - **changelog:** update changelog [skip ci]
 - **changelog:** add Unreleased dev section and curated highlights
